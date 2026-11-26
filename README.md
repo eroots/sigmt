@@ -26,7 +26,16 @@ sigmt
 
 ## Batch processing (Phoenix)
 
-Phoenix MTU-5C projects can be processed without the GUI from a YAML config:
+Phoenix MTU-5C projects can be processed without the GUI from a YAML config.
+A starting config with one run per station can be generated from the project folder:
+
+```
+sigmt-batch-config C:/path/to/project    # writes <project>/sigmt_batch_config.yaml
+```
+
+Stations without Hx/Hy are set to borrow them from the nearest station that overlaps in
+time; overlapping stations are listed as comments to help choose remote references.
+Then:
 
 ```
 sigmt-batch my_runs.yaml             # process every run marked run: true

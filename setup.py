@@ -22,6 +22,7 @@ setup(
         'console_scripts': [
             'sigmt=sigmt.main:main',
             'sigmt-batch=sigmt.batch.phoenix_batch:main',
+            'sigmt-batch-config=sigmt.batch.make_config:main',
         ],
     },
     python_requires='>=3.8',
