@@ -68,6 +68,20 @@ def _check_keys(section: Dict, allowed: set, where: str) -> None:
         raise ConfigError(f"Unknown key(s) in {where}: {sorted(unknown)}. Allowed: {sorted(allowed)}")
 
 
+def _check_decimation(value: Any, where: str) -> None:
+    """decimation must be null, an integer factor >= 2, or a non-empty list of such factors."""
+    if value is None:
+        return
+    factors = value if isinstance(value, list) else [value]
+    bad = [f for f in factors
+           if isinstance(f, bool) or not isinstance(f, int) or f < 2]
+    if not factors or bad:
+        raise ConfigError(
+            f"Invalid decimation in {where}: {value!r}. Use null, an integer factor >= 2 "
+            f"(e.g. 5), or a list of factors applied one after another (e.g. [5, 5]). "
+            f"To decimate only one sampling rate, set decimation under per_rate for that rate.")
+
+
 def load_config(path: str) -> Dict[str, Any]:
     with open(path, "r", encoding="utf-8") as f:
         cfg = yaml.safe_load(f) or {}
@@ -89,6 +103,10 @@ def load_config(path: str) -> Dict[str, Any]:
         for rate, params in (per_rate or {}).items():
             _check_keys(params or {}, set(DEFAULT_PARAMS) - {"sampling_rates"},
                         f"{where} per_rate[{rate}]")
+            _check_decimation((params or {}).get("decimation"), f"{where} per_rate[{rate}]")
+    _check_decimation(defaults.get("decimation"), "defaults")
+    for run in cfg["runs"]:
+        _check_decimation(run.get("decimation"), f"run {run['site']}")
     return cfg
 
 

@@ -27,7 +27,10 @@ defaults:
   sampling_rates: all        # 'all' = every rate present in all stations of the run, or e.g. [24000, 150]
   notch: false               # notch filter on/off
   notch_frequency: null      # null = from project setup
-  decimation: null           # null, a factor (e.g. 5), or a list of factors applied in turn
+  decimation: null           # null (none), a factor (e.g. 5), or a list of factors applied one
+                             # after another to the SAME data: [5, 5] = decimate by 25 in total.
+                             # Applies to every sampling rate of the run; to decimate only one
+                             # rate, set it under per_rate (see below), e.g. per_rate: {150: {decimation: 5}}
   fft_length: auto           # 'auto' or an integer power of 2
   parzen_radius: auto        # 'auto' (0.25 for fs >= 512 Hz, else 0.4) or a number
   md_threshold: 1.5          # Mahalanobis distance threshold
@@ -44,10 +47,12 @@ defaults:
                              # if no bursts match, the error message suggests the offset.
   save_plots: false          # save app. res/phase, tipper and coherency PNGs
 
-  # Optional per-sampling-rate overrides (any parameter above except sampling_rates)
+  # Optional per-sampling-rate overrides (any parameter above except sampling_rates),
+  # keyed by the recorded sampling rate (before any decimation).
   per_rate:
     150:
       fft_length: auto
+      # decimation: 5        # e.g. decimate only the 150 Hz data (-> 30 Hz)
 
 # Each run produces EDIs for one site.
 #   site:          main station (E-lines, and Hz if it has one; EDI location comes from here)
