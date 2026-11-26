@@ -24,6 +24,23 @@ sigmt
 * <a href="https://ajithabh.com/projects/sigmt/sigmt_metronix_user_guide.html" target="_blank">Read Metronix User Guide</a>
 * <a href="https://ajithabh.com/projects/sigmt/sigmt_phoenix_user_guide.html" target="_blank">Read Phoenix User Guide</a>
 
+## Batch processing (Phoenix)
+
+Phoenix MTU-5C projects can be processed without the GUI from a YAML config:
+
+```
+sigmt-batch my_runs.yaml             # process every run marked run: true
+sigmt-batch my_runs.yaml --dry-run   # check stations, channels and calibration files only
+sigmt-batch my_runs.yaml --only SITE # process just one run (even if marked run: false)
+```
+
+Each run names a main site and, optionally, a station to borrow horizontal
+magnetics (Hx/Hy) from and a remote-reference station. E-line lengths come from
+the main site; every magnetic channel is calibrated with the coil that recorded
+it. One EDI is written per sampling rate (`edi_<site>_<fs>Hz.edi`) together with
+a `<site>_processing_log.yaml`. See
+[examples/phoenix_batch_example.yaml](examples/phoenix_batch_example.yaml) for all options.
+
 ## How to cite?
 If you use SigMT for publication, please cite the following paper:
 

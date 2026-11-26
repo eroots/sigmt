@@ -14,12 +14,14 @@ setup(
               'sigmt.gui.phoenix',
               'sigmt.utils.edi', 'sigmt.utils.metronix',
               'sigmt.utils.phoenix',
-              'sigmt.gui.project_related'],
+              'sigmt.gui.project_related',
+              'sigmt.batch'],
     include_package_data=True,
     install_requires=requirements,
     entry_points={
         'console_scripts': [
             'sigmt=sigmt.main:main',
+            'sigmt-batch=sigmt.batch.phoenix_batch:main',
         ],
     },
     python_requires='>=3.8',

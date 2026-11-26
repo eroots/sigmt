@@ -1,0 +1,77 @@
+# SigMT batch processing config (Phoenix MTU-5C)
+#
+# Run with:    sigmt-batch phoenix_batch_example.yaml
+# Check only:  sigmt-batch phoenix_batch_example.yaml --dry-run
+# One run:     sigmt-batch phoenix_batch_example.yaml --only atha21_20
+#
+# One EDI is written per run per sampling rate, named edi_<name>_<fs>Hz.edi,
+# plus a <name>_processing_log.yaml recording which stations/coils/parameters
+# were used. Merge the per-rate EDIs afterwards with the EDI merger.
+
+# SigMT Phoenix project folder (contains time_series/, calibration_files/, project_setup/)
+project_dir: C:/Users/eroots/work/TEST
+
+# Where EDIs and logs go. Default: <project_dir>/edi
+output_dir: null
+
+# Which metadata file to read per station:
+#   auto    - empower_recmeta.json if present, otherwise recmeta.json (recommended:
+#             EMpower's file carries the edited coil serials and E-line lengths)
+#   empower - always empower_recmeta.json
+#   recmeta - always recmeta.json (what the GUI uses)
+metadata_source: auto
+
+# Parameters applied to every run unless the run overrides them.
+# Values shown are the defaults (the same values the GUI pre-fills).
+defaults:
+  sampling_rates: all        # 'all' = every rate present in all stations of the run, or e.g. [24000, 150]
+  notch: false               # notch filter on/off
+  notch_frequency: null      # null = from project setup
+  decimation: null           # null, a factor (e.g. 5), or a list of factors applied in turn
+  fft_length: auto           # 'auto' or an integer power of 2
+  parzen_radius: auto        # 'auto' (0.25 for fs >= 512 Hz, else 0.4) or a number
+  md_threshold: 1.5          # Mahalanobis distance threshold
+  processing_mode: null      # null = from project setup; 'MT + Tipper' or 'MT Only'
+                             # (falls back to 'MT Only' automatically if no Hz is in use)
+  hz_source: auto            # auto: main site's Hz if recorded, otherwise none
+                             # main / borrowed / none
+  coherency_threshold: null  # e.g. {threshold: 0.9, min_percent: 20}
+  pd_threshold: null         # e.g. {component: Electric, min: -10, max: 10}
+  coil_serials: null         # override coil serials, e.g. {hx: 1506, hy: 1504}
+  segment_time_offsets: null # segmented data (> 150 Hz) only: shift a station's burst timestamps
+                             # by whole seconds before matching, e.g. {atha21_19: -1}.
+                             # Different firmware versions can label the same burst 1 s apart;
+                             # if no bursts match, the error message suggests the offset.
+  save_plots: false          # save app. res/phase, tipper and coherency PNGs
+
+  # Optional per-sampling-rate overrides (any parameter above except sampling_rates)
+  per_rate:
+    150:
+      fft_length: auto
+
+# Each run produces EDIs for one site.
+#   site:          main station (E-lines, and Hz if it has one; EDI location comes from here)
+#   borrow_h_from: station whose Hx/Hy coils are used (optional)
+#   remote:        remote-reference station, uses its own Hx/Hy coils (optional)
+#   name:          name used for the EDI/log (default: site)
+#   run:           false to skip (e.g. already processed); --only NAME forces it
+# Any parameter from 'defaults' (and per_rate) can also be set per run.
+runs:
+  - site: atha21_19
+    run: true
+
+  - site: atha21_20
+    borrow_h_from: atha21_19
+    run: true
+    per_rate:
+      24000:
+        # atha21_19 (fw v1.27) labels its 24 kHz bursts 1 s later than atha21_20 (fw v1.54);
+        # verified by cross-correlating the two stations' E1 bursts (in sync to < 1 sample).
+        segment_time_offsets: {atha21_19: -1}
+
+  - site: atha21_27b
+    remote: atha21_19
+    run: false
+    per_rate:
+      24000:
+        coherency_threshold: {threshold: 0.9, min_percent: 20}
