@@ -3,9 +3,7 @@ First landing window for the Phoenix specific operations.
 
 """
 
-import json
 import os
-import re
 import time
 
 import numpy as np
@@ -21,6 +19,8 @@ from PyQt5.QtWidgets import (
 )
 from scipy import signal
 
+from sigmt.batch import phoenix_stations
+from sigmt.batch.phoenix_stations import PhoenixStation
 from sigmt.core import data_selection_tools as dstools
 from sigmt.core import perform_data_selection as pds
 from sigmt.core import plots
@@ -115,6 +115,15 @@ class MainWindow(QMainWindow):
         self.file_type = None
 
         self.remotesite = None
+        # Station combinations (borrowed horizontal magnetics)
+        self.borrowsite = None
+        self.borrowsite_dropdown = None
+        self.metadata_source_dropdown = None
+        self.station_local = None
+        self.station_borrow = None
+        self.station_remote = None
+        self.channel_sources = None
+        self.segment_time_offsets = {}
         #
         self.interface = 'Phoenix'
         self.init_ui()
@@ -187,6 +196,18 @@ class MainWindow(QMainWindow):
         load_sites_button = QPushButton("Load Sites")
         load_sites_button.clicked.connect(self.load_sites)
         load_sites_layout.addWidget(load_sites_button)
+        load_sites_layout.addSpacing(20)
+        load_sites_layout.addWidget(QLabel("Metadata file:"))
+        self.metadata_source_dropdown = QComboBox()
+        self.metadata_source_dropdown.addItem(
+            "Auto (empower_recmeta.json if present)", "auto")
+        self.metadata_source_dropdown.addItem("empower_recmeta.json", "empower")
+        self.metadata_source_dropdown.addItem("recmeta.json", "recmeta")
+        self.metadata_source_dropdown.setToolTip(
+            "EMpower's empower_recmeta.json carries edited coil serials and E-line lengths;\n"
+            "recmeta.json is the file written by the receiver.")
+        self.metadata_source_dropdown.currentIndexChanged.connect(self.metadata_source_changed)
+        load_sites_layout.addWidget(self.metadata_source_dropdown)
         load_sites_layout.setAlignment(Qt.AlignTop | Qt.AlignLeft)
         section1_layout.addWidget(load_sites_widget)
         #
@@ -202,7 +223,18 @@ class MainWindow(QMainWindow):
         self.remotesite_dropdown = QComboBox()
         self.remotesite_dropdown.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         site_selection_layout.addWidget(self.remotesite_dropdown)
+        site_selection_layout.addWidget(QLabel("Borrow Hx/Hy from:"))
+        self.borrowsite_dropdown = QComboBox()
+        self.borrowsite_dropdown.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.borrowsite_dropdown.setToolTip(
+            "Use another station's horizontal magnetic channels (and coil calibrations)\n"
+            "with the local site's electric channels. The local site's Hz is used if recorded.")
+        site_selection_layout.addWidget(self.borrowsite_dropdown)
         section1_layout.addWidget(site_selection_widget)
+        #
+        self.channel_assignment_label = QLabel("")
+        self.channel_assignment_label.setWordWrap(True)
+        section1_layout.addWidget(self.channel_assignment_label)
         #
         section1_grid_widget = QWidget()
         section1_grid_layout = QGridLayout()
@@ -535,12 +567,15 @@ class MainWindow(QMainWindow):
         self.parzen_radius_entry.clear()
         self.md_threshold_entry.clear()
 
+        self.channel_assignment_label.setText("")
         try:
             self.localsite_dropdown.currentIndexChanged.disconnect(self.site_dropdown_changed)
             self.remotesite_dropdown.currentIndexChanged.disconnect(self.site_dropdown_changed)
+            self.borrowsite_dropdown.currentIndexChanged.disconnect(self.site_dropdown_changed)
             self.sampling_frequency_dropdown.clear()
             self.localsite = None
             self.remotesite = None
+            self.borrowsite = None
         except:
             pass
 
@@ -559,17 +594,43 @@ class MainWindow(QMainWindow):
                 self.remotesite_dropdown.addItem("Select---")
                 self.remotesite_dropdown.addItems(self.allsites)
                 self.remotesite_dropdown.currentIndexChanged.connect(self.site_dropdown_changed)
+                self.borrowsite_dropdown.clear()
+                self.borrowsite_dropdown.addItem("None")
+                self.borrowsite_dropdown.addItems(self.allsites)
+                self.borrowsite_dropdown.currentIndexChanged.connect(self.site_dropdown_changed)
             except Exception as e:
                 QMessageBox.critical(self, "Error", f"An error occurred while loading sites: {e}")
         else:
             QMessageBox.warning(self, "Warning", "Please create and/or open a project!")
             return
 
+    def metadata_source_changed(self) -> None:
+        """
+        Re-evaluate the site selection when the metadata file choice changes.
+
+        :return: None
+        :rtype: NoneType
+
+        """
+        if self.localsite_dropdown is not None and self.localsite_dropdown.currentIndex() > 0:
+            self.site_dropdown_changed()
+
+    def _reset_dropdown(self, dropdown: QComboBox) -> None:
+        """Set a site dropdown back to its first entry without re-triggering checks."""
+        dropdown.blockSignals(True)
+        dropdown.setCurrentIndex(0)
+        dropdown.blockSignals(False)
+
     def site_dropdown_changed(self) -> None:
         """
-        Gets current text from local site and remote site dropdown menus and
-        gets sampling frequencies available in both stations.
-        Displays in the sampling frequency dropdown.
+        Gets the local, remote and borrowed-H sites from the dropdown menus,
+        decides which station each channel comes from, checks firmware and time
+        overlap between the stations and lists the sampling frequencies
+        available in all of them.
+
+        Channels: Ex/Ey (and Hz, if recorded) from the local site; Hx/Hy from the
+        borrowed-H site if one is selected, otherwise from the local site; Rx/Ry
+        from the remote site.
 
         :return: None
         :rtype: NoneType
@@ -579,176 +640,227 @@ class MainWindow(QMainWindow):
         self.fft_length_dropdown.clear()
         self.parzen_radius_entry.clear()
         self.md_threshold_entry.clear()
+        self.sampling_frequency_dropdown.clear()
+        self.channel_assignment_label.setText("")
+        self.channel_sources = None
+        self.segment_time_offsets = {}
 
+        if self.localsite_dropdown.currentIndex() <= 0:
+            return
         self.localsite = self.localsite_dropdown.currentText()
-        self.localsite_path = os.path.join(
-            self.project_dir,
-            'time_series',
-            self.localsite
-        )
+        self.remotesite = (None if self.remotesite_dropdown.currentIndex() <= 0
+                           else self.remotesite_dropdown.currentText())
+        self.borrowsite = (None if self.borrowsite_dropdown.currentIndex() <= 0
+                           else self.borrowsite_dropdown.currentText())
 
-        # Find the first valid recording folder
-        # allow anything after the timestamp
-        recording_pattern = re.compile(
-            r"^\d+_\d{4}-\d{2}-\d{2}-\d{6}(?:_.+)?$"
-        )
+        for role, site, dropdown in (("Remote", self.remotesite, self.remotesite_dropdown),
+                                     ("Borrow H", self.borrowsite, self.borrowsite_dropdown)):
+            if site is not None and site == self.localsite:
+                QMessageBox.warning(self, "Warning",
+                                    f"{role} site cannot be the same as the local site.")
+                self._reset_dropdown(dropdown)
+                self.site_dropdown_changed()
+                return
 
-        recording_folders = sorted(
-            entry for entry in os.listdir(self.localsite_path)
-            if os.path.isdir(os.path.join(self.localsite_path, entry))
-            and recording_pattern.match(entry)
-        )
+        metadata_source = self.metadata_source_dropdown.currentData()
+        try:
+            local = PhoenixStation.load(self.project_dir, self.localsite, metadata_source)
+            borrowed = (None if self.borrowsite is None else
+                        PhoenixStation.load(self.project_dir, self.borrowsite, metadata_source))
+            remote = (None if self.remotesite is None else
+                      PhoenixStation.load(self.project_dir, self.remotesite, metadata_source))
+        except Exception as e:
+            QMessageBox.critical(self, "Error", f"An error occurred while reading site metadata: {e}")
+            return
 
-        # Full path to the first recording folder
-        self.localsite_path = os.path.join(
-            self.localsite_path,
-            recording_folders[0]
-        )
+        station_warnings = [w for st in (local, borrowed, remote) if st for w in st.warnings]
+        if station_warnings:
+            QMessageBox.warning(self, "Multiple recordings", "\n\n".join(station_warnings))
 
-        unique_samp_values = phoenix_utils.get_sampling_rate_list(
-            recording_path=self.localsite_path)
-
-        if self.remotesite_dropdown.currentText() == "Select---":
-            self.remotesite = None
-        else:
-            self.remotesite = self.remotesite_dropdown.currentText()
-            self.remotesite_path = os.path.join(
-                self.project_dir,
-                'time_series',
-                self.remotesite
-            )
-
-        # Read metadata
-        # Define the file path
-        local_recmeta_file = os.path.join(
-            self.localsite_path,
-            'recmeta.json'
-        )
-
-        # Read JSON file
-        with open(local_recmeta_file, 'r', encoding='utf-8') as f:
-            self.recmeta_data_local = json.load(f)
-
-        local_channel_map = self.recmeta_data_local['channel_map']['mapping']
-        self.local_channel_map = {ch['tag']: ch['idx'] for ch in local_channel_map}
-
-        # Finding overlapping measurements
-        if self.remotesite is not None:
-            remote_recording_folders = sorted(
-                entry for entry in os.listdir(self.remotesite_path)
-                if os.path.isdir(os.path.join(self.remotesite_path, entry))
-                and recording_pattern.match(entry)
-            )
-
-            # Full path to the first recording folder
-            self.remotesite_path = os.path.join(
-                self.remotesite_path,
-                remote_recording_folders[0]
-            )
-
-            remote_recmeta_file = os.path.join(
-                self.remotesite_path,
-                'recmeta.json'
-            )
-
-            # Read JSON file
-            with open(remote_recmeta_file, 'r', encoding='utf-8') as f:
-                self.recmeta_data_remote = json.load(f)
-
-            remote_channel_map = self.recmeta_data_remote['channel_map']['mapping']
-            self.remote_channel_map = {ch['tag']: ch['idx'] for ch in remote_channel_map}
-
-            local_start_time = self.recmeta_data_local.get('start', None)
-            remote_start_time = self.recmeta_data_remote.get('start', None)
-
-            local_stop_time = self.recmeta_data_local.get('stop', None)
-            remote_stop_time = self.recmeta_data_remote.get('stop', None)
-
-            local_firmware_version = self.recmeta_data_local.get('sw_version', None)
-            remote_firmware_version = self.recmeta_data_remote.get('sw_version', None)
-
+        # Firmware and recorded-time overlap checks for each additional station
+        for role, station, dropdown in (("remote reference", remote, self.remotesite_dropdown),
+                                        ("borrowed H", borrowed, self.borrowsite_dropdown)):
+            if station is None:
+                continue
             if not phoenix_utils.is_firmware_compatible(
-                    local_firmware_version=local_firmware_version,
-                    remote_firmware_version=remote_firmware_version
-            ):
+                    local_firmware_version=local.firmware,
+                    remote_firmware_version=station.firmware):
                 QMessageBox.warning(
                     self,
                     "Firmware Version Mismatch",
-                    "Cannot proceed with the remote reference due to a firmware "
-                    "version mismatch.\n\n"
-                    "The local and remote stations must both be running firmware "
-                    "below v2.0, or both be running firmware v2.0 or later. "
+                    f"Cannot use {station.name} as {role} due to a firmware version mismatch "
+                    f"({local.name}: {local.firmware}, {station.name}: {station.firmware}).\n\n"
+                    "Both stations must be running firmware below v2.0, or both v2.0 or later. "
                     "Using firmware versions from different ranges may cause timing issues."
                 )
-                self.remotesite = None
-                self.remotesite_dropdown.setCurrentIndex(0)
+                self._reset_dropdown(dropdown)
+                self.site_dropdown_changed()
                 return
 
             overlap_seconds, overlap_hms = phoenix_utils.get_time_overlap(
-                local_start=local_start_time,
-                local_stop=local_stop_time,
-                remote_start=remote_start_time,
-                remote_stop=remote_stop_time,
+                local_start=local.metadata.get('start'),
+                local_stop=local.metadata.get('stop'),
+                remote_start=station.metadata.get('start'),
+                remote_stop=station.metadata.get('stop'),
             )
-
-            if overlap_seconds > 0:
-                print(f"Overlap: {overlap_hms}")
-            else:
-                print("No overlap")
-
             if overlap_seconds < 1:
                 QMessageBox.warning(
-                    self,
-                    'Warning',
-                    "Remote reference processing cannot be done as "
-                    f"only {overlap_hms} (hh:mm:ss) overlap is found based on the start and stop "
-                    f"times in recmeta.json."
-                )
-
-                self.remotesite = None
-                self.remotesite_dropdown.setCurrentIndex(0)
+                    self, 'Warning',
+                    f"{station.name} cannot be used as {role} as only {overlap_hms} (hh:mm:ss) "
+                    "overlap is found based on the start and stop times in the metadata.")
+                self._reset_dropdown(dropdown)
+                self.site_dropdown_changed()
+                return
+            reply = QMessageBox.question(
+                self,
+                f"Confirm {'Remote Reference' if role == 'remote reference' else 'Borrowed H'}",
+                f"An overlap of {overlap_hms} (hh:mm:ss) with {station.name} is found based on "
+                "the start and stop times in the metadata.\n\n"
+                f"Do you want to continue with {station.name} as {role}?",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.Yes
+            )
+            if reply == QMessageBox.No:
+                self._reset_dropdown(dropdown)
+                self.site_dropdown_changed()
                 return
 
-            else:
+        try:
+            sources, plan_warnings = phoenix_stations.plan_channels(
+                main=local, borrowed_h=borrowed, remote=remote, hz_source="auto")
+        except ValueError as e:
+            QMessageBox.warning(self, "Channel selection", str(e))
+            self.channel_assignment_label.setText(f"<b>Channels:</b> {e}")
+            return
+
+        notes = list(plan_warnings)
+        has_hz = any(src.component == "hz" for src in sources)
+        if self.project_setup['processing_mode'] == 'MT + Tipper' and not has_hz:
+            notes.append(f"{local.name} has no Hz channel: processing will be 'MT Only'.")
+        if notes:
+            QMessageBox.information(self, "Information", "\n\n".join(notes))
+
+        self.station_local, self.station_borrow, self.station_remote = local, borrowed, remote
+        self.channel_sources = sources
+        self.recmeta_data_local = local.metadata
+        self.recmeta_data_remote = remote.metadata if remote is not None else None
+
+        assignment = ", ".join(f"{src.component}: {src.station.name}:{src.tag}" for src in sources)
+        meta_files = ", ".join(f"{st.name}: {os.path.basename(st.metadata_file)}"
+                               for st in (local, borrowed, remote) if st)
+        self.channel_assignment_label.setText(
+            f"<b>Channels</b> - {assignment}<br><b>Metadata</b> - {meta_files}")
+
+        # Sampling frequencies available in every station used
+        rates = set(local.sampling_rates())
+        for station in (borrowed, remote):
+            if station is not None:
+                rates &= set(station.sampling_rates())
+        self.sampling_frequency_dropdown.addItems([str(r) for r in sorted(rates)])
+
+    def _processing_mode(self) -> str:
+        """
+        Processing mode for the current selection: the project setup mode, but
+        'MT Only' if Hz is not available for the selected sites.
+
+        :return: processing mode
+        :rtype: str
+
+        """
+        mode = self.project_setup['processing_mode']
+        if (mode == 'MT + Tipper' and self.channel_sources is not None
+                and not any(src.component == 'hz' for src in self.channel_sources)):
+            return 'MT Only'
+        return mode
+
+    def _read_selected_time_series(self, sampling_rate: int):
+        """
+        Read and time-align the time series of all selected stations.
+
+        :return: time series dictionary, or None if reading was cancelled/failed
+        """
+        qapp_instance = QApplication.instance()
+
+        def show_progress():
+            dialog = QProgressDialog("Reading time series data...\nPlease wait.", None, 0, 0, self)
+            dialog.setWindowModality(Qt.WindowModal)
+            dialog.setWindowTitle("Please wait")
+            dialog.setCancelButton(None)
+            dialog.setMinimumDuration(0)
+            dialog.show()
+            qapp_instance.processEvents()
+            return dialog
+
+        multi_station = len({src.station.name for src in self.channel_sources}) > 1
+
+        if self.file_type == 'decimated_continuous':
+            progress_dialog = show_progress()
+            try:
+                time_series, overlap = phoenix_stations.read_continuous(
+                    self.channel_sources, sampling_rate)
+            except ValueError as error:
+                progress_dialog.close()
+                QMessageBox.warning(
+                    self, "Warning",
+                    "Processing cannot be performed because no valid time-series overlap was "
+                    f"found between the selected stations.\n\n{error}")
+                return None
+            progress_dialog.close()
+            print(f"Time series overlap: {overlap}")
+            return time_series
+
+        while True:
+            progress_dialog = show_progress()
+            try:
+                time_series, overlap = phoenix_stations.read_segmented(
+                    self.channel_sources, sampling_rate, self.segment_time_offsets)
+                progress_dialog.close()
+                break
+            except phoenix_stations.NoCommonSegmentsError as error:
+                progress_dialog.close()
+                if not error.suggested_offsets:
+                    QMessageBox.warning(
+                        self, "Warning",
+                        "Processing cannot be performed because no common segments were found "
+                        "between the selected stations.")
+                    return None
+                lines = "\n".join(
+                    f"  {name}: shift {shift:+d} s ({error.suggested_matches[name]} segments match)"
+                    for name, shift in error.suggested_offsets.items())
                 reply = QMessageBox.question(
-                    self,
-                    'Confirm Remote Reference',
-                    f"An overlap of {overlap_hms} (hh:mm:ss) is found based on the start and stop "
-                    f"times in recmeta.json.\n\n"
-                    "Do you want to continue with remote reference processing?",
-                    QMessageBox.Yes | QMessageBox.No,
-                    QMessageBox.Yes
-                )
-
+                    self, "Segment timestamps do not match",
+                    "No segments share the same timestamp in all stations. Different Phoenix "
+                    "firmware versions can label the same burst with timestamps 1 s apart.\n\n"
+                    f"Shifting the timestamps as follows makes segments match:\n{lines}\n\n"
+                    "Apply this shift? (Check that this is expected for your instruments.)",
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
                 if reply == QMessageBox.No:
-                    self.remotesite = None
-                    self.remotesite_dropdown.setCurrentIndex(0)
-                    return
+                    return None
+                self.segment_time_offsets.update(error.suggested_offsets)
+            except ValueError as error:
+                progress_dialog.close()
+                QMessageBox.warning(self, "Warning",
+                                    f"Processing cannot be performed.\n\n{error}")
+                return None
 
-            # Here get unique sampling rates in both
-            unique_sampling_rates_rr = phoenix_utils.get_sampling_rate_list(
-                recording_path=self.remotesite_path
+        if multi_station:
+            reply = QMessageBox.question(
+                self,
+                'Confirm Station Combination',
+                f"{overlap} found at a sampling frequency of {sampling_rate} Hz.\n\n"
+                "Do you want to continue?",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.Yes
             )
-
-            verified_sampling_rates = sorted(
-                set(unique_samp_values) | set(unique_sampling_rates_rr))
-
-        else:
-            self.recmeta_data_remote = None
-            self.remote_channel_map = None
-            verified_sampling_rates = unique_samp_values
-
-        if self.remotesite is None:
-            verified_sampling_rates = unique_samp_values
-
-        # Displaying in sampling frequency dropdown
-        self.sampling_frequency_dropdown.clear()  # Clear existing dropdown
-        self.sampling_frequency_dropdown.addItems(verified_sampling_rates)  # Add new values
+            if reply == QMessageBox.No:
+                return None
+        return time_series
 
     def read_ts(self) -> None:
         """
-        Reads time series based from local and remote station (if requested).
-        Type of reading is decided based on the sampling rate.
+        Reads time series from the local station and, if selected, the
+        borrowed-H and remote stations. Type of reading is decided based on the
+        sampling rate.
 
         :return: None
         :rtype: NoneType
@@ -768,25 +880,9 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, 'Warning', "Please choose sampling frequency.")
             return
 
-        if self.localsite is None:
+        if self.localsite is None or self.channel_sources is None:
             QMessageBox.warning(self, 'Warning', "Please choose local and/or remote site.")
             return
-
-        progress_dialog = QProgressDialog(
-            "Reading time series data...\nPlease wait.",
-            None,
-            0,
-            0,
-            self
-        )
-        progress_dialog.setWindowModality(Qt.WindowModal)
-        progress_dialog.setWindowTitle("Please wait")
-        progress_dialog.setCancelButton(None)
-        progress_dialog.setMinimumDuration(0)
-        progress_dialog.show()
-
-        qapp_instance = QApplication.instance()
-        qapp_instance.processEvents()
 
         if int(self.sfreq_selected) > 150:
             self.file_type = 'decimated_segmented'
@@ -799,185 +895,23 @@ class MainWindow(QMainWindow):
             sampling_rate=int(self.sfreq_selected)
         )
 
-        # Reading time series data
-        if self.file_type == 'decimated_continuous':
-            self.time_series, local_timestamp = phoenix_utils.read_decimated_continuous_data(
-                recording_path=self.localsite_path,
-                channel_map=self.local_channel_map,
-                file_extension=self.file_extension
-            )
+        time_series = self._read_selected_time_series(int(self.sfreq_selected))
+        if time_series is None:
+            return
+        self.time_series = time_series
 
-            if self.remotesite:
-                # need to fix remote time alignment for this decimated continuous
-                remote_time_series, remote_timestamp = phoenix_utils.read_decimated_continuous_data(
-                    recording_path=self.remotesite_path,
-                    channel_map=self.remote_channel_map,
-                    file_extension=self.file_extension
-                )
-
-                try:
-                    self.time_series, remote_time_series = (
-                        phoenix_utils.align_continuous_time_series(
-                            local_ts=self.time_series,
-                            local_timestamp=local_timestamp,
-                            remote_ts=remote_time_series,
-                            remote_timestamp=remote_timestamp,
-                            sampling_rate=int(self.sfreq_selected),
-                        )
-                    )
-                except ValueError:
-                    progress_dialog.close()
-                    qapp_instance.processEvents()
-                    QMessageBox.warning(
-                        self,
-                        "Warning",
-                        "Remote reference processing cannot be performed because "
-                        "no valid time-series overlap was found. This may be due to "
-                        "inconsistent sampling durations."
-                    )
-
-                    self.remotesite = None
-                    self.remotesite_dropdown.setCurrentIndex(0)
-                    return
-
-                remote_time_series_length = len(
-                    next(iter(remote_time_series.get("run0", {}).values()))
-                )
-                local_time_series_length = len(
-                    next(iter(self.time_series.get("run0", {}).values()))
-                )
-
-                if remote_time_series_length != local_time_series_length:
-                    progress_dialog.close()
-                    qapp_instance.processEvents()
-                    QMessageBox.warning(
-                        self,
-                        "Warning",
-                        "Remote reference processing cannot be performed because "
-                        "the aligned local and remote time series have different lengths."
-                    )
-
-                    self.remotesite = None
-                    self.remotesite_dropdown.setCurrentIndex(0)
-                    return
-
-                for run in self.time_series:
-                    if run not in remote_time_series:
-                        continue
-
-                    if "hx" in remote_time_series[run]:
-                        self.time_series[run]["rx"] = remote_time_series[run]["hx"].copy()
-
-                    if "hy" in remote_time_series[run]:
-                        self.time_series[run]["ry"] = remote_time_series[run]["hy"].copy()
-
-        elif self.file_type == 'decimated_segmented':
-            self.time_series = phoenix_utils.read_decimated_segmented_data(
-                recording_path=self.localsite_path,
-                channel_map=self.local_channel_map,
-                file_extension=self.file_extension
-            )
-            if self.remotesite:
-                remote_time_series = phoenix_utils.read_decimated_segmented_data(
-                    recording_path=self.remotesite_path,
-                    channel_map=self.remote_channel_map,
-                    file_extension=self.file_extension
-                )
-
-                overlap_count, _ = phoenix_utils.count_matching_timestamps(
-                    local_ts=self.time_series,
-                    remote_ts=remote_time_series,
-                )
-
-                if overlap_count < 1:
-                    progress_dialog.close()
-                    qapp_instance.processEvents()
-                    QMessageBox.warning(
-                        self,
-                        "Warning",
-                        "Remote reference processing cannot be performed because "
-                        "no valid time-series overlap was found. This may be due to "
-                        "inconsistent sampling durations."
-                    )
-
-                    self.remotesite = None
-                    self.remotesite_dropdown.setCurrentIndex(0)
-                    return
-
-                reply = QMessageBox.question(
-                    self,
-                    'Confirm Remote Reference',
-                    f"{overlap_count} overlapping decimated segment(s) found "
-                    f"at a sampling frequency of {self.sfreq_selected} Hz.\n\n"
-                    "Do you want to continue with remote reference processing?",
-                    QMessageBox.Yes | QMessageBox.No,
-                    QMessageBox.Yes
-                )
-
-                if reply == QMessageBox.No:
-                    self.remotesite = None
-                    self.remotesite_dropdown.setCurrentIndex(0)
-                    progress_dialog.close()
-                    qapp_instance.processEvents()
-                    return
-
-                try:
-                    self.time_series, remote_time_series = (
-                        phoenix_utils.trim_to_matching_timestamps(
-                            local_ts=self.time_series,
-                            remote_ts=remote_time_series,
-                        )
-                    )
-
-                except ValueError as error:
-                    progress_dialog.close()
-                    qapp_instance.processEvents()
-                    QMessageBox.warning(
-                        self,
-                        "Remote Reference Error",
-                        f"Remote reference processing cannot continue.\n\n{error}"
-                    )
-
-                    self.remotesite = None
-                    self.remotesite_dropdown.setCurrentIndex(0)
-                    return
-
-                num_remote_segments = len(remote_time_series.keys())
-                num_local_segments = len(self.time_series.keys())
-
-                min_num_segments = min(num_remote_segments, num_local_segments)
-
-                self.time_series = dict(list(self.time_series.items())[:min_num_segments])
-                remote_time_series = dict(
-                    list(remote_time_series.items())[:min_num_segments])
-
-                for run in self.time_series.keys():
-                    if 'hx' in remote_time_series[run].keys():
-                        self.time_series[run]['rx'] = remote_time_series[run]['hx'].copy()
-                    if 'hy' in remote_time_series[run].keys():
-                        self.time_series[run]['ry'] = remote_time_series[run]['hy'].copy()
-
-        # read data here
         self.procinfo['fs'] = int(self.sfreq_selected)
 
-        # Read calibration data
+        # Read calibration data: E-line lengths from the local site, each coil's
+        # calibration from the station whose coil recorded that channel.
         try:
-            self.calibration_data_electric = phoenix_utils.prepare_calibration_data_electric(
-                local_recmeta_data=self.recmeta_data_local,
-                channel_map=self.local_channel_map
-            )
-
-            self.calibration_data_magnetic = phoenix_utils.prepare_calibration_data_magnetic(
+            (self.calibration_data_electric, self.calibration_data_magnetic,
+             coil_serials) = phoenix_stations.build_calibration(
                 project_dir=self.project_dir,
-                local_recmeta_data=self.recmeta_data_local,
-                local_channel_map=self.local_channel_map,
-                remote_recmeta_data=self.recmeta_data_remote,
-                remote_channel_map=self.remote_channel_map,
+                main=self.station_local,
+                sources=self.channel_sources,
             )
-
         except (ValueError, FileNotFoundError) as error:
-            progress_dialog.close()
-            qapp_instance.processEvents()
             QMessageBox.warning(
                 self,
                 "Calibration Error",
@@ -988,6 +922,10 @@ class MainWindow(QMainWindow):
         num_samples = len(next(
             v for v in next(iter(self.time_series.values())).values() if isinstance(v, np.ndarray)))
 
+        channel_lines = "\n".join(
+            f"  {src.component}: {src.station.name} {src.tag}"
+            + (f" (coil {coil_serials[src.component]})" if src.component in coil_serials else "")
+            for src in self.channel_sources)
         QMessageBox.information(
             self,
             "Information",
@@ -996,6 +934,8 @@ class MainWindow(QMainWindow):
             f"Sampling frequency: {self.procinfo['fs']} Hz\n"
             f"File type: {self.file_type.replace('_', ' ').title()}\n"
             f"Number of continuous samples: {num_samples}\n"
+            f"Processing mode: {self._processing_mode()}\n"
+            f"Channels:\n{channel_lines}\n"
         )
 
         self.procinfo['nsamples_mostly'] = num_samples
@@ -1022,9 +962,6 @@ class MainWindow(QMainWindow):
         self.parzen_radius_entry.setText(str(parzen_radius))
         # Updating MD thresholds
         self.md_threshold_entry.setText(str(1.5))
-
-        progress_dialog.close()
-        qapp_instance.processEvents()
 
     def decimate(self) -> None:
         """
@@ -1135,8 +1072,9 @@ class MainWindow(QMainWindow):
             if self.time_series is not None:
                 self.procinfo['localsite'] = self.localsite
                 self.procinfo['remotesite'] = self.remotesite
+                self.procinfo['borrowed_h_site'] = self.borrowsite
                 self.procinfo['notch'] = self.notch_status
-                self.procinfo['processing_mode'] = self.project_setup['processing_mode']
+                self.procinfo['processing_mode'] = self._processing_mode()
                 self.procinfo['fft_length'] = int(self.fft_length_dropdown.currentText())
                 self.procinfo['parzen_radius'] = float(self.parzen_radius_entry.text())
                 self.procinfo['md_thresh'] = float(self.md_threshold_entry.text())
@@ -1183,7 +1121,7 @@ class MainWindow(QMainWindow):
                 ('time_window', 'frequency'), dstools.cohex(self.bandavg_dataset))
             self.bandavg_dataset['coh_ey'] = (
                 ('time_window', 'frequency'), dstools.cohey(self.bandavg_dataset))
-            if not self.project_setup['processing_mode'] == "MT Only":
+            if not self.procinfo['processing_mode'] == "MT Only":
                 self.bandavg_dataset['coh_hz'] = (
                     ('time_window', 'frequency'), dstools.cohhz(self.bandavg_dataset))
             self.bandavg_dataset['alpha_h'], self.bandavg_dataset[
@@ -1406,9 +1344,9 @@ class MainWindow(QMainWindow):
             output_channels = None
             coh_thresh = float(self.coherency_threshold_edit.text())
             min_percent = float(self.minimum_data_edit.text())
-            if self.project_setup['processing_mode'] == "MT + Tipper":
+            if self._processing_mode() == "MT + Tipper":
                 output_channels = ['ex', 'ey', 'hz']
-            elif self.project_setup['processing_mode'] == "MT Only":
+            elif self._processing_mode() == "MT Only":
                 output_channels = ['ex', 'ey']
             self.bandavg_dataset = pds.perform_coh_thresh(self.bandavg_dataset, coh_thresh,
                                                           min_percent,
@@ -1503,7 +1441,7 @@ class MainWindow(QMainWindow):
 
         """
         if self.project_setup:
-            if not self.project_setup['processing_mode'] == "MT Only":
+            if not self._processing_mode() == "MT Only":
                 plots.plot_tipper(self.estimates, self.procinfo)
 
     def plot_coherency(self) -> None:
@@ -1524,7 +1462,9 @@ class MainWindow(QMainWindow):
         :rtype: NoneType
 
         """
-        edi_ops.save_edi(self.estimates, self.procinfo, self.project_setup)
+        run_setup = dict(self.project_setup)
+        run_setup['processing_mode'] = self.procinfo.get('processing_mode', self._processing_mode())
+        edi_ops.save_edi(self.estimates, self.procinfo, run_setup)
 
     def open_edi_merger(self) -> None:
         """

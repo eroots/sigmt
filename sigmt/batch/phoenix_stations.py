@@ -304,18 +304,33 @@ def read_continuous(
     return {"run0": merged}, desc
 
 
-def _suggest_segment_offsets(per_station) -> str:
+class NoCommonSegmentsError(ValueError):
+    """
+    Raised when no segment timestamps are shared by all stations.
+
+    ``suggested_offsets`` maps station name -> whole-second shift (to add to that
+    station's timestamps) that would make the most segments match, and
+    ``suggested_matches`` gives how many segments would then match.
+    """
+
+    def __init__(self, message: str, suggested_offsets: Dict[str, int],
+                 suggested_matches: Dict[str, int]):
+        super().__init__(message)
+        self.suggested_offsets = suggested_offsets
+        self.suggested_matches = suggested_matches
+
+
+def _suggest_segment_offsets(per_station) -> Tuple[Dict[str, int], Dict[str, int]]:
     """For each non-main station, find the whole-second timestamp shift that matches most segments."""
-    main_name, main_map = per_station[0]
+    _, main_map = per_station[0]
     main_keys = set(main_map)
-    hints = []
+    offsets, matches = {}, {}
     for name, m in per_station[1:]:
         best = max(range(-5, 6), key=lambda s: len(main_keys & {k + s * 1000 for k in m}))
         n = len(main_keys & {k + best * 1000 for k in m})
         if best != 0 and n:
-            hints.append(f"{n} segments match if {name}'s timestamps are shifted by {best:+d} s "
-                         f"(segment_time_offsets: {{{name}: {best}}})")
-    return "; ".join(hints)
+            offsets[name], matches[name] = best, n
+    return offsets, matches
 
 
 def read_segmented(
@@ -354,9 +369,13 @@ def read_segmented(
 
     common = sorted(set.intersection(*(set(m) for _, m in per_station)))
     if not common:
-        hint = _suggest_segment_offsets(per_station)
-        raise ValueError("No segment timestamps are common to all stations."
-                         + (f" Hint: {hint}." if hint else ""))
+        offsets, matches = _suggest_segment_offsets(per_station)
+        hint = "; ".join(
+            f"{matches[name]} segments match if {name}'s timestamps are shifted by {s:+d} s "
+            f"(segment_time_offsets: {{{name}: {s}}})" for name, s in offsets.items())
+        raise NoCommonSegmentsError(
+            "No segment timestamps are common to all stations." + (f" Hint: {hint}." if hint else ""),
+            offsets, matches)
 
     merged = {}
     skipped = 0
