@@ -48,6 +48,8 @@ DEFAULT_PARAMS: Dict[str, Any] = {
     "pd_threshold": None,           # None or {component: Electric, min: -10, max: 10}
     "coil_serials": None,           # None or {hx: serial, hy: serial, hz: ..., rx: ..., ry: ...}
     "segment_time_offsets": None,   # None or {station: seconds} for segmented (>150 Hz) data
+    "invert_channels": None,        # None -> follow metadata polInv; a list -> exactly these
+                                    # channels are inverted (polInv ignored), [] -> none
     "save_plots": False,
 }
 
@@ -82,6 +84,19 @@ def _check_decimation(value: Any, where: str) -> None:
             f"To decimate only one sampling rate, set decimation under per_rate for that rate.")
 
 
+def _check_invert_channels(value: Any, where: str) -> None:
+    """invert_channels must be null or a list of channel names without duplicates."""
+    if value is None:
+        return
+    valid = stations_mod.COMPONENTS
+    if (not isinstance(value, list) or any(c not in valid for c in value)
+            or len(set(value)) != len(value)):
+        raise ConfigError(
+            f"Invalid invert_channels in {where}: {value!r}. Use null (follow the polInv flags "
+            f"in the metadata) or a list of channels from {list(valid)}, e.g. [hx]; "
+            f"[] inverts nothing.")
+
+
 def load_config(path: str) -> Dict[str, Any]:
     with open(path, "r", encoding="utf-8") as f:
         cfg = yaml.safe_load(f) or {}
@@ -104,9 +119,13 @@ def load_config(path: str) -> Dict[str, Any]:
             _check_keys(params or {}, set(DEFAULT_PARAMS) - {"sampling_rates"},
                         f"{where} per_rate[{rate}]")
             _check_decimation((params or {}).get("decimation"), f"{where} per_rate[{rate}]")
+            _check_invert_channels((params or {}).get("invert_channels"),
+                                   f"{where} per_rate[{rate}]")
     _check_decimation(defaults.get("decimation"), "defaults")
+    _check_invert_channels(defaults.get("invert_channels"), "defaults")
     for run in cfg["runs"]:
         _check_decimation(run.get("decimation"), f"run {run['site']}")
+        _check_invert_channels(run.get("invert_channels"), f"run {run['site']}")
     return cfg
 
 
@@ -247,6 +266,8 @@ def process_rate(
     cal_e, cal_m, serials = stations_mod.build_calibration(
         project_dir, main, sources, params.get("coil_serials"))
     record["coil_serials"] = serials
+    inversions = stations_mod.resolve_inversions(sources, params.get("invert_channels"))
+    record["inverted_channels"] = inversions
     record["e_lines_m"] = {k: dict(v) for k, v in cal_e.items()}
 
     file_type = "decimated_segmented" if rate > 150 else "decimated_continuous"
@@ -258,6 +279,9 @@ def process_rate(
             sources, rate, params.get("segment_time_offsets"))
     log(f"  Read {file_type.replace('_', ' ')} data: {overlap} [{time.time() - t0:.0f} s]")
     record["overlap"] = overlap
+    if inversions:
+        stations_mod.apply_inversions(time_series, inversions)
+        log("  Polarity inverted: " + ", ".join(f"{c} ({why})" for c, why in inversions.items()))
 
     fs = float(rate)
     decimation = params.get("decimation")
@@ -428,8 +452,12 @@ def run_batch(config_path: str, only: Optional[List[str]] = None, dry_run: bool 
                         main, borrowed, remote, params["hz_source"])
                     _, _, serials = stations_mod.build_calibration(
                         project_dir, main, sources, params.get("coil_serials"))
+                    inversions = stations_mod.resolve_inversions(
+                        sources, params.get("invert_channels"))
                     chans = ", ".join(f"{s.component}<-{s.station.name}:{s.tag}" for s in sources)
-                    log(f"  [{rate} Hz] {chans}; coil serials {serials}")
+                    inv = (", inverted " + ", ".join(f"{c} ({w})" for c, w in inversions.items())
+                           if inversions else "")
+                    log(f"  [{rate} Hz] {chans}; coil serials {serials}{inv}")
                     for w in warnings:
                         log(f"  WARNING: {w}")
                     summary.append((name, rate, "ok (dry run)"))

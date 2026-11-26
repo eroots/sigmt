@@ -48,6 +48,8 @@ DEFAULT_COMMENTS = {
     "pd_threshold": "e.g. {component: Electric, min: -10, max: 10}",
     "coil_serials": "override coil serials, e.g. {hx: 1506, hy: 1504}",
     "segment_time_offsets": "24 kHz only, e.g. {other_site: -1}; a failed run suggests the value",
+    "invert_channels": "null = follow metadata polInv; a list (e.g. [hx]) = exactly these, "
+                       "polInv ignored; [] = none",
     "save_plots": "save app. res/phase, tipper and coherency PNGs",
 }
 
@@ -145,6 +147,10 @@ def build_runs(project_dir: str, metadata_source: str) -> Tuple[List[Dict], List
                  f"{os.path.basename(st.metadata_file)}, firmware {st.firmware}, "
                  f"channels {' '.join(st.available_tags())}, rates {st.sampling_rates()}"]
         notes += st.warnings
+        inverted = [tag for tag in st.available_tags() if st.polarity_inverted(tag)]
+        if inverted:
+            notes.append(f"Metadata marks {', '.join(inverted)} as polarity-inverted (polInv); "
+                         f"these will be flipped unless invert_channels is set.")
         neighbours = _neighbours(st, all_stations)
         borrow = None
         run_flag = True

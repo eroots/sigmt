@@ -14,7 +14,7 @@ from PyQt5.QtGui import QIcon
 from PyQt5.QtWidgets import (
     QMainWindow, QAction, QFileDialog, QMessageBox,
     QWidget, QVBoxLayout, QComboBox, QLabel,
-    QPushButton, QHBoxLayout, QRadioButton, QGroupBox,
+    QPushButton, QHBoxLayout, QRadioButton, QGroupBox, QCheckBox,
     QGridLayout, QLineEdit, QSizePolicy, QApplication, QProgressDialog
 )
 from scipy import signal
@@ -124,6 +124,9 @@ class MainWindow(QMainWindow):
         self.station_remote = None
         self.channel_sources = None
         self.segment_time_offsets = {}
+        self.invert_checkboxes = {}
+        self.invert_manual_checkbox = None
+        self.inversions = {}
         #
         self.interface = 'Phoenix'
         self.init_ui()
@@ -235,6 +238,26 @@ class MainWindow(QMainWindow):
         self.channel_assignment_label = QLabel("")
         self.channel_assignment_label.setWordWrap(True)
         section1_layout.addWidget(self.channel_assignment_label)
+        #
+        polarity_widget = QWidget()
+        polarity_layout = QHBoxLayout()
+        polarity_layout.setContentsMargins(0, 0, 0, 0)
+        polarity_widget.setLayout(polarity_layout)
+        polarity_layout.addWidget(QLabel("Invert polarity:"))
+        for comp in phoenix_stations.COMPONENTS:
+            checkbox = QCheckBox(comp)
+            checkbox.setEnabled(False)
+            self.invert_checkboxes[comp] = checkbox
+            polarity_layout.addWidget(checkbox)
+        self.invert_manual_checkbox = QCheckBox("Set manually (ignore metadata polInv)")
+        self.invert_manual_checkbox.setToolTip(
+            "Off: channels follow the polInv flag in each station's metadata (shown ticked).\n"
+            "On: exactly the ticked channels are inverted; polInv is ignored.")
+        self.invert_manual_checkbox.toggled.connect(self.update_polarity_controls)
+        polarity_layout.addSpacing(20)
+        polarity_layout.addWidget(self.invert_manual_checkbox)
+        polarity_layout.setAlignment(Qt.AlignLeft)
+        section1_layout.addWidget(polarity_widget)
         #
         section1_grid_widget = QWidget()
         section1_grid_layout = QGridLayout()
@@ -644,6 +667,7 @@ class MainWindow(QMainWindow):
         self.channel_assignment_label.setText("")
         self.channel_sources = None
         self.segment_time_offsets = {}
+        self.update_polarity_controls()
 
         if self.localsite_dropdown.currentIndex() <= 0:
             return
@@ -757,6 +781,51 @@ class MainWindow(QMainWindow):
             if station is not None:
                 rates &= set(station.sampling_rates())
         self.sampling_frequency_dropdown.addItems([str(r) for r in sorted(rates)])
+        self.update_polarity_controls()
+
+    def update_polarity_controls(self) -> None:
+        """
+        Refresh the 'Invert polarity' checkboxes for the current channel selection.
+        Without manual mode they show (read-only) the polInv flags from the metadata;
+        in manual mode the user ticks exactly the channels to invert.
+
+        :return: None
+        :rtype: NoneType
+
+        """
+        in_use = {src.component: src for src in (self.channel_sources or [])}
+        manual = self.invert_manual_checkbox.isChecked()
+        for comp, checkbox in self.invert_checkboxes.items():
+            src = in_use.get(comp)
+            if src is None:
+                checkbox.setChecked(False)
+                checkbox.setEnabled(False)
+                checkbox.setToolTip("Channel not used with the current site selection.")
+                continue
+            flag = src.station.polarity_inverted(src.tag)
+            checkbox.setToolTip(f"{src.station.name} {src.tag}: polInv = {flag} in "
+                                f"{os.path.basename(src.station.metadata_file)}")
+            if manual:
+                checkbox.setEnabled(True)
+            else:
+                checkbox.setChecked(flag)
+                checkbox.setEnabled(False)
+
+    def _current_inversions(self) -> dict:
+        """
+        Channels to invert for the current selection: {component: 'polInv' | 'manual'}.
+
+        :return: inversions
+        :rtype: dict
+
+        """
+        if not self.channel_sources:
+            return {}
+        if self.invert_manual_checkbox.isChecked():
+            chosen = [comp for comp, checkbox in self.invert_checkboxes.items()
+                      if checkbox.isEnabled() and checkbox.isChecked()]
+            return phoenix_stations.resolve_inversions(self.channel_sources, chosen)
+        return phoenix_stations.resolve_inversions(self.channel_sources, None)
 
     def _processing_mode(self) -> str:
         """
@@ -898,6 +967,11 @@ class MainWindow(QMainWindow):
         time_series = self._read_selected_time_series(int(self.sfreq_selected))
         if time_series is None:
             return
+        self.inversions = self._current_inversions()
+        if self.inversions:
+            phoenix_stations.apply_inversions(time_series, self.inversions)
+            print("Polarity inverted: " + ", ".join(
+                f"{c} ({why})" for c, why in self.inversions.items()))
         self.time_series = time_series
 
         self.procinfo['fs'] = int(self.sfreq_selected)
@@ -925,6 +999,8 @@ class MainWindow(QMainWindow):
         channel_lines = "\n".join(
             f"  {src.component}: {src.station.name} {src.tag}"
             + (f" (coil {coil_serials[src.component]})" if src.component in coil_serials else "")
+            + (f" [inverted: {self.inversions[src.component]}]"
+               if src.component in self.inversions else "")
             for src in self.channel_sources)
         QMessageBox.information(
             self,

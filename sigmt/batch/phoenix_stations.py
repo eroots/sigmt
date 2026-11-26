@@ -151,6 +151,11 @@ class PhoenixStation:
     def available_tags(self) -> List[str]:
         return [tag for tag in TAG_TO_COMPONENT if self.has_channel(tag)]
 
+    def polarity_inverted(self, tag: str) -> bool:
+        """True if the metadata marks this channel as polarity-inverted (EMpower 'polInv')."""
+        cfg = self._chan_config(tag)
+        return bool(cfg.get("polInv", False)) if cfg else False
+
     def coil_serial(self, tag: str) -> str:
         cfg = self._chan_config(tag)
         serial = None if cfg is None else cfg.get("serial")
@@ -232,6 +237,45 @@ def plan_channels(
             sources.append(ChannelSource(comp, remote, tag))
 
     return sources, warnings
+
+
+COMPONENTS = ("ex", "ey", "hx", "hy", "hz", "rx", "ry")
+
+
+def resolve_inversions(
+        sources: List[ChannelSource],
+        invert_channels: Optional[List[str]] = None,
+) -> Dict[str, str]:
+    """
+    Decide which channels get their polarity flipped (multiplied by -1).
+
+    :param invert_channels: None -> follow each channel's 'polInv' flag in the metadata of
+                            the station it comes from. A list (possibly empty) -> exactly these
+                            components are inverted and 'polInv' is ignored.
+    :return: {component: reason} for every channel to invert; reason is 'polInv' or 'manual'.
+    """
+    in_use = {src.component for src in sources}
+    if invert_channels is None:
+        return {src.component: "polInv" for src in sources
+                if src.station.polarity_inverted(src.tag)}
+
+    unknown = [c for c in invert_channels if c not in COMPONENTS]
+    if unknown:
+        raise ValueError(f"invert_channels has unknown channel(s) {unknown}; "
+                         f"valid: {list(COMPONENTS)}")
+    unused = [c for c in invert_channels if c not in in_use]
+    if unused:
+        raise ValueError(f"invert_channels lists {unused}, which are not used in this run "
+                         f"(channels in use: {sorted(in_use)})")
+    return {c: "manual" for c in invert_channels}
+
+
+def apply_inversions(time_series: Dict[str, Dict[str, np.ndarray]], inversions: Dict[str, str]) -> None:
+    """Multiply the given components by -1 in every run (in place)."""
+    for run in time_series.values():
+        for comp in inversions:
+            if comp in run:
+                run[comp] = -run[comp]
 
 
 def check_firmware(stations: List[PhoenixStation]) -> None:

@@ -46,7 +46,8 @@ sigmt-batch my_runs.yaml --only SITE # process just one run (even if marked run:
 Each run names a main site and, optionally, a station to borrow horizontal
 magnetics (Hx/Hy) from and a remote-reference station. E-line lengths come from
 the main site; every magnetic channel is calibrated with the coil that recorded
-it. One EDI is written per sampling rate (`edi_<site>_<fs>Hz.edi`) together with
+it. Channels marked as polarity-inverted (`polInv`) in the metadata are flipped
+automatically; `invert_channels` sets the inverted channels explicitly instead. One EDI is written per sampling rate (`edi_<site>_<fs>Hz.edi`) together with
 a `<site>_processing_log.yaml`. See
 [examples/phoenix_batch_example.yaml](examples/phoenix_batch_example.yaml) for all options.
 

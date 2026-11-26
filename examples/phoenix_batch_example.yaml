@@ -45,6 +45,12 @@ defaults:
                              # by whole seconds before matching, e.g. {atha21_19: -1}.
                              # Different firmware versions can label the same burst 1 s apart;
                              # if no bursts match, the error message suggests the offset.
+  invert_channels: null      # channel polarity (sign flip of the time series):
+                             #   null - follow the polInv flag of each channel in the metadata of
+                             #          the station it comes from (EMpower sets polInv)
+                             #   [hx] - invert exactly these channels (ex ey hx hy hz rx ry);
+                             #          polInv is then ignored completely
+                             #   []   - invert nothing, even if polInv is set
   save_plots: false          # save app. res/phase, tipper and coherency PNGs
 
   # Optional per-sampling-rate overrides (any parameter above except sampling_rates),
