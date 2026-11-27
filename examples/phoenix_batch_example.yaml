@@ -64,6 +64,13 @@ defaults:
                              #   {r_suffix} ('_R-<remote>' or empty).
                              # e.g. output_name: '{site}_{fs}Hz{r_suffix}'
                              # Two outputs with the same name in one batch are refused.
+  if_exists: rename          # when an output (EDI or its plots) already exists:
+                             #   rename    - write <name>_run_2, _run_3, ... (one more than the
+                             #               highest existing number); plots get the same suffix
+                             #   overwrite - replace the existing files
+                             #   skip      - leave them and do not process that run/rate
+                             # The command-line flag --if-exists overrides this for all runs.
+                             # Processing logs are never overwritten unless this is 'overwrite'.
 
   # Optional per-sampling-rate overrides (any parameter above except sampling_rates),
   # keyed by the recorded sampling rate (before any decimation).

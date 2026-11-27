@@ -111,6 +111,8 @@ Batch processing (Phoenix MTU-5C):
   sigmt batch runs.yaml --only atha21_20    Process only this station (by run name or site),
                                             even if it is marked run: false
   sigmt batch runs.yaml --only SITE1 SITE2  Process several named stations
+  sigmt batch runs.yaml --if-exists skip    When an output already exists: rename (default,
+                                            adds _run_2, _run_3, ...), overwrite, or skip
 
 Config generation:
   sigmt config C:/path/to/project           Write <project>/sigmt_batch_config.yaml with one

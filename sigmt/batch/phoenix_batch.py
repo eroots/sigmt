@@ -21,7 +21,7 @@ import os
 import sys
 import time
 import traceback
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import xarray as xr
@@ -52,7 +52,10 @@ DEFAULT_PARAMS: Dict[str, Any] = {
                                     # channels are inverted (polInv ignored), [] -> none
     "save_plots": False,
     "output_name": None,            # None -> DEFAULT_OUTPUT_NAME; or a template, see output_name()
+    "if_exists": "rename",          # rename / overwrite / skip, when an output already exists
 }
+
+IF_EXISTS_MODES = ("rename", "overwrite", "skip")
 
 # Default file name (without extension) for EDIs and plots. Parts for borrowed H and
 # remote reference are only added when they are used, e.g.
@@ -89,6 +92,66 @@ def output_name(template: Optional[str], run_name: str, site: str, fs: float,
         raise ValueError(f"output_name {template!r} gives an invalid file name {name!r}"
                          + (f" (contains {' '.join(bad)})" if bad else ""))
     return name
+
+
+PLOT_KINDS = ("app_res_phase", "tipper", "coherency")
+
+
+def _output_files(output_dir: str, stem: str) -> List[str]:
+    """Files that an output named <stem> writes (EDI and plots)."""
+    return ([os.path.join(output_dir, f"{stem}.edi")]
+            + [os.path.join(output_dir, "plots", f"{stem}_{kind}.png") for kind in PLOT_KINDS])
+
+
+def _log_file(output_dir: str, stem: str) -> str:
+    return os.path.join(output_dir, f"{stem}_processing_log.yaml")
+
+
+def _next_run_number(output_dir: str, stem: str, reserved: set) -> int:
+    """
+    One more than the highest '<stem>_run_<n>' already present (EDI, plots or log, on disk
+    or reserved earlier in this batch); 2 if only the un-numbered output exists.
+    """
+    endings = [".edi", "_processing_log.yaml"] + [f"_{kind}.png" for kind in PLOT_KINDS]
+    prefix = f"{stem}_run_"
+    names = list(reserved)
+    for folder in (output_dir, os.path.join(output_dir, "plots")):
+        if os.path.isdir(folder):
+            names += os.listdir(folder)
+    highest = 1
+    for name in names:
+        if not name.startswith(prefix):
+            continue
+        rest = name[len(prefix):]
+        for ending in endings:
+            if rest.endswith(ending):
+                rest = rest[:-len(ending)]
+                break
+        if rest.isdigit():  # also matches reserved names, which have no ending
+            highest = max(highest, int(rest))
+    return highest + 1
+
+
+def resolve_existing(output_dir: str, stem: str, mode: str, reserved: set,
+                     is_log: bool = False) -> Tuple[Optional[str], Optional[str]]:
+    """
+    Decide the final output name when files may already exist.
+
+    :param mode: 'rename' (append _run_<n>), 'overwrite' or 'skip'
+    :param reserved: names already planned earlier in this batch (not yet on disk)
+    :return: (final stem or None to skip, note for the log or None)
+    """
+    files = [_log_file(output_dir, stem)] if is_log else _output_files(output_dir, stem)
+    existing = [f for f in files if os.path.exists(f)]
+    if not existing and stem not in reserved:
+        return stem, None
+    shown = os.path.basename(existing[0]) if existing else stem
+    if mode == "overwrite" and stem not in reserved:
+        return stem, f"overwriting existing {shown}"
+    if mode == "skip":
+        return None, f"{shown} already exists"
+    new = f"{stem}_run_{_next_run_number(output_dir, stem, reserved)}"
+    return new, f"{shown} already exists; writing {new}"
 
 
 def _final_fs(rate: int, decimation: Any) -> float:
@@ -199,6 +262,12 @@ def _check_thresholds(section: Dict, where: str) -> None:
             raise ConfigError(f"In {where}: {e}") from e
 
 
+def _check_if_exists(value: Any, where: str) -> None:
+    if value is not None and value not in IF_EXISTS_MODES:
+        raise ConfigError(f"Invalid if_exists in {where}: {value!r}. "
+                          f"Use one of {', '.join(IF_EXISTS_MODES)}.")
+
+
 def _check_output_name(value: Any, where: str) -> None:
     """output_name must be null or a template string that formats to a valid file name."""
     if value is None:
@@ -237,15 +306,18 @@ def load_config(path: str) -> Dict[str, Any]:
                                    f"{where} per_rate[{rate}]")
             _check_output_name((params or {}).get("output_name"), f"{where} per_rate[{rate}]")
             _check_thresholds(params or {}, f"{where} per_rate[{rate}]")
+            _check_if_exists((params or {}).get("if_exists"), f"{where} per_rate[{rate}]")
     _check_decimation(defaults.get("decimation"), "defaults")
     _check_invert_channels(defaults.get("invert_channels"), "defaults")
     _check_output_name(defaults.get("output_name"), "defaults")
     _check_thresholds(defaults, "defaults")
+    _check_if_exists(defaults.get("if_exists"), "defaults")
     for run in cfg["runs"]:
         _check_decimation(run.get("decimation"), f"run {run['site']}")
         _check_invert_channels(run.get("invert_channels"), f"run {run['site']}")
         _check_output_name(run.get("output_name"), f"run {run['site']}")
         _check_thresholds(run, f"run {run['site']}")
+        _check_if_exists(run.get("if_exists"), f"run {run['site']}")
     return cfg
 
 
@@ -361,8 +433,12 @@ def process_rate(
         rate: int,
         params: Dict[str, Any],
         log,
+        stem: str,
 ) -> Dict[str, Any]:
-    """Process one run at one sampling rate. Returns a record for the run log."""
+    """
+    Process one run at one sampling rate and write <stem>.edi (and plots).
+    Returns a record for the run log.
+    """
     from sigmt.core.robust_estimation import RobustEstimation
     from sigmt.utils import utils
     from sigmt.utils.edi import edi_ops
@@ -421,9 +497,6 @@ def process_rate(
                   if fft_length == "auto" else int(fft_length))
     parzen = params["parzen_radius"]
     parzen = utils.get_parzen(fs) if parzen == "auto" else float(parzen)
-
-    stem = output_name(params.get("output_name"), run_name, main.name, fs,
-                       borrowed_h.name if borrowed_h else None, remote.name if remote else None)
 
     lat, lon, elev = main.location()
     notch_frequency = params["notch_frequency"] or project_setup["notch_frequency"]
@@ -535,7 +608,11 @@ def _resolve_run(cfg, run, station_cache, metadata_source):
     return main, borrowed, remote, rates
 
 
-def run_batch(config_path: str, only: Optional[List[str]] = None, dry_run: bool = False) -> int:
+def run_batch(config_path: str, only: Optional[List[str]] = None, dry_run: bool = False,
+              if_exists: Optional[str] = None) -> int:
+    """
+    :param if_exists: overrides the config's if_exists for every output (rename/overwrite/skip).
+    """
     from sigmt.utils import utils
 
     cfg = load_config(config_path)
@@ -553,7 +630,21 @@ def run_batch(config_path: str, only: Optional[List[str]] = None, dry_run: bool 
     station_cache: Dict[str, PhoenixStation] = {}
     summary = []
     used_names: Dict[str, str] = {}  # output file name -> "run @ rate" that produced it
-    used_log_stems: Dict[str, int] = {}
+    reserved: set = set()            # final output/log names planned in this batch
+    if if_exists is not None and if_exists not in IF_EXISTS_MODES:
+        raise ConfigError(f"--if-exists must be one of {', '.join(IF_EXISTS_MODES)}")
+
+    def plan_output(params, name, main, borrowed, remote, rate):
+        """-> (configured name, final name or None to skip, note)"""
+        stem = output_name(params.get("output_name"), name, main.name,
+                           _final_fs(rate, params.get("decimation")),
+                           borrowed.name if borrowed else None, remote.name if remote else None)
+        claim_name(stem, f"{name} @ {rate} Hz")
+        mode = if_exists or params.get("if_exists") or "rename"
+        final, note = resolve_existing(output_dir, stem, mode, reserved)
+        if final:
+            reserved.add(final)
+        return stem, final, note
 
     def claim_name(stem: str, owner: str) -> None:
         if stem in used_names:
@@ -602,16 +693,16 @@ def run_batch(config_path: str, only: Optional[List[str]] = None, dry_run: bool 
                     chans = ", ".join(f"{s.component}<-{s.station.name}:{s.tag}" for s in sources)
                     inv = (", inverted " + ", ".join(f"{c} ({w})" for c, w in inversions.items())
                            if inversions else "")
-                    stem = output_name(params.get("output_name"), name, main.name,
-                                       _final_fs(rate, params.get("decimation")),
-                                       borrowed.name if borrowed else None,
-                                       remote.name if remote else None)
-                    claim_name(stem, f"{name} @ {rate} Hz")
+                    stem, final, note = plan_output(params, name, main, borrowed, remote, rate)
                     log(f"  [{rate} Hz] {chans}; coil serials {serials}{inv}")
-                    log(f"  [{rate} Hz] output: {stem}.edi")
+                    if final is None:
+                        log(f"  [{rate} Hz] output: would skip ({note})")
+                    else:
+                        log(f"  [{rate} Hz] output: {final}.edi" + (f" ({note})" if note else ""))
                     for w in warnings:
                         log(f"  WARNING: {w}")
-                    summary.append((name, rate, "ok (dry run)"))
+                    summary.append((name, rate, "ok (dry run)" if final else
+                                    f"would skip: {note}"))
                 except Exception as e:  # noqa: BLE001
                     log(f"  [{rate} Hz] ERROR: {e}")
                     summary.append((name, rate, f"failed: {e}"))
@@ -633,13 +724,18 @@ def run_batch(config_path: str, only: Optional[List[str]] = None, dry_run: bool 
             t0 = time.time()
             try:
                 params = params_for(cfg, run, rate)
-                claim_name(output_name(params.get("output_name"), name, main.name,
-                                       _final_fs(rate, params.get("decimation")),
-                                       borrowed.name if borrowed else None,
-                                       remote.name if remote else None),
-                           f"{name} @ {rate} Hz")
+                stem, final, note = plan_output(params, name, main, borrowed, remote, rate)
+                if final is None:
+                    log(f"  Skipped: {note} (if_exists: skip)")
+                    run_log["results"].append({"sampling_rate": rate, "skipped": note})
+                    summary.append((name, rate, f"skipped: {note}"))
+                    continue
+                if note:
+                    log(f"  NOTE: {note}")
                 record = process_rate(project_dir, project_setup, output_dir, name, main,
-                                      borrowed, remote, rate, params, log)
+                                      borrowed, remote, rate, params, log, final)
+                if note:
+                    record["output_note"] = note
                 record["config_parameters"] = params
                 record["elapsed_s"] = round(time.time() - t0, 1)
                 run_log["results"].append(record)
@@ -650,16 +746,21 @@ def run_batch(config_path: str, only: Optional[List[str]] = None, dry_run: bool 
                 run_log["results"].append({"sampling_rate": rate, "error": str(e)})
                 summary.append((name, rate, f"failed: {e}"))
 
+        if not any("skipped" not in r for r in run_log["results"]):
+            log("  Nothing processed; no processing log written.")
+            continue
         os.makedirs(output_dir, exist_ok=True)
         log_stem = output_name("{name}{h_suffix}{r_suffix}", name, main.name, 0,
                                borrowed.name if borrowed else None,
                                remote.name if remote else None)
-        # Several runs can share site/borrow/remote (e.g. different decimation): number them.
-        count = used_log_stems.get(log_stem, 0) + 1
-        used_log_stems[log_stem] = count
-        if count > 1:
-            log_stem = f"{log_stem}_{count}"
-        log_path = os.path.join(output_dir, f"{log_stem}_processing_log.yaml")
+        # A log is only overwritten in overwrite mode; otherwise (and when several runs in
+        # this batch share the same name) it gets _run_<n>, like the outputs.
+        log_mode = if_exists or params_for(cfg, run, None).get("if_exists") or "rename"
+        log_stem, _ = resolve_existing(output_dir, log_stem,
+                                       "overwrite" if log_mode == "overwrite" else "rename",
+                                       reserved, is_log=True)
+        reserved.add(log_stem)
+        log_path = _log_file(output_dir, log_stem)
         with open(log_path, "w", encoding="utf-8") as f:
             yaml.safe_dump(_plain(run_log), f, sort_keys=False)
         log(f"  Processing log: {log_path}")
@@ -691,13 +792,18 @@ def main(argv: Optional[List[str]] = None, prog: str = "sigmt-batch") -> None:
     parser.add_argument("--dry-run", action="store_true",
                         help="Check stations, channels, sampling rates and calibration files "
                              "without processing.")
+    parser.add_argument("--if-exists", choices=IF_EXISTS_MODES,
+                        help="What to do when an output file already exists, for every run "
+                             "(overrides if_exists in the config): rename (append _run_<n>), "
+                             "overwrite, or skip.")
     args = parser.parse_args(argv)
 
     import matplotlib
     matplotlib.use("Agg")  # never open plot windows in batch mode
 
     try:
-        sys.exit(run_batch(args.config, only=args.only, dry_run=args.dry_run))
+        sys.exit(run_batch(args.config, only=args.only, dry_run=args.dry_run,
+                           if_exists=args.if_exists))
     except ConfigError as e:
         print(f"Config error: {e}", file=sys.stderr)
         sys.exit(2)

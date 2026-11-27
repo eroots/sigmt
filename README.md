@@ -58,7 +58,9 @@ the main site; every magnetic channel is calibrated with the coil that recorded
 it. Channels marked as polarity-inverted (`polInv`) in the metadata are flipped
 automatically; `invert_channels` sets the inverted channels explicitly instead. One EDI is written per sampling rate, named
 `<site>-<fs>Hz[_H-<borrowed H site>][_R-<remote site>].edi` (e.g. `abc1-150Hz_H-abc2_R-abc3.edi`;
-change it with `output_name`), together with a processing log. See
+change it with `output_name`), together with a processing log. Existing outputs are kept:
+by default a re-run writes `..._run_2`, `..._run_3` (set `if_exists` to `overwrite` or
+`skip`, or use `--if-exists`). See
 [examples/phoenix_batch_example.yaml](examples/phoenix_batch_example.yaml) for all options.
 
 ## How to cite?

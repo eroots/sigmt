@@ -53,6 +53,7 @@ DEFAULT_COMMENTS = {
     "save_plots": "save app. res/phase, tipper and coherency PNGs",
     "output_name": "null = <name>-<fs>Hz[_H-<borrow>][_R-<remote>]; or a template, "
                    "e.g. '{site}_{fs}Hz'",
+    "if_exists": "existing output: rename (add _run_<n>) / overwrite / skip",
 }
 
 
