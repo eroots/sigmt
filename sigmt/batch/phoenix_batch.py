@@ -517,9 +517,9 @@ def _plain(obj):
     return obj
 
 
-def main(argv: Optional[List[str]] = None) -> None:
+def main(argv: Optional[List[str]] = None, prog: str = "sigmt-batch") -> None:
     parser = argparse.ArgumentParser(
-        prog="sigmt-batch",
+        prog=prog,
         description="Batch-process Phoenix MTU-5C data with SigMT from a YAML config.")
     parser.add_argument("config", help="Path to the batch config YAML file.")
     parser.add_argument("--only", nargs="+", metavar="NAME",

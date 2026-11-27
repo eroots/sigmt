@@ -230,9 +230,9 @@ def render_config(project_dir: str, metadata_source: str, runs: List[Dict]) -> s
     return "\n".join(lines)
 
 
-def main(argv: Optional[List[str]] = None) -> None:
+def main(argv: Optional[List[str]] = None, prog: str = "sigmt-batch-config") -> None:
     parser = argparse.ArgumentParser(
-        prog="sigmt-batch-config",
+        prog=prog,
         description="Generate a starting sigmt-batch config for all stations in a Phoenix "
                     "SigMT project.")
     parser.add_argument("project_dir", help="SigMT Phoenix project folder (contains time_series/).")

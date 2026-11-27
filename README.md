@@ -24,6 +24,15 @@ sigmt
 * <a href="https://ajithabh.com/projects/sigmt/sigmt_metronix_user_guide.html" target="_blank">Read Metronix User Guide</a>
 * <a href="https://ajithabh.com/projects/sigmt/sigmt_phoenix_user_guide.html" target="_blank">Read Phoenix User Guide</a>
 
+## Command-line usage
+
+```
+sigmt                       # launch the GUI
+sigmt --help                # list all commands and options
+sigmt batch runs.yaml       # batch processing (same as sigmt-batch)
+sigmt config PROJECT_DIR    # generate a batch config (same as sigmt-batch-config)
+```
+
 ## Batch processing (Phoenix)
 
 Phoenix MTU-5C projects can be processed without the GUI from a YAML config.
