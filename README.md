@@ -56,8 +56,9 @@ Each run names a main site and, optionally, a station to borrow horizontal
 magnetics (Hx/Hy) from and a remote-reference station. E-line lengths come from
 the main site; every magnetic channel is calibrated with the coil that recorded
 it. Channels marked as polarity-inverted (`polInv`) in the metadata are flipped
-automatically; `invert_channels` sets the inverted channels explicitly instead. One EDI is written per sampling rate (`edi_<site>_<fs>Hz.edi`) together with
-a `<site>_processing_log.yaml`. See
+automatically; `invert_channels` sets the inverted channels explicitly instead. One EDI is written per sampling rate, named
+`<site>-<fs>Hz[_H-<borrowed H site>][_R-<remote site>].edi` (e.g. `abc1-150Hz_H-abc2_R-abc3.edi`;
+change it with `output_name`), together with a processing log. See
 [examples/phoenix_batch_example.yaml](examples/phoenix_batch_example.yaml) for all options.
 
 ## How to cite?

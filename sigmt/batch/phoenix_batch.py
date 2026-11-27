@@ -51,7 +51,52 @@ DEFAULT_PARAMS: Dict[str, Any] = {
     "invert_channels": None,        # None -> follow metadata polInv; a list -> exactly these
                                     # channels are inverted (polInv ignored), [] -> none
     "save_plots": False,
+    "output_name": None,            # None -> DEFAULT_OUTPUT_NAME; or a template, see output_name()
 }
+
+# Default file name (without extension) for EDIs and plots. Parts for borrowed H and
+# remote reference are only added when they are used, e.g.
+#   abc1-150Hz                 single site
+#   abc1-150Hz_H-abc2          Hx/Hy borrowed from abc2
+#   abc1-150Hz_H-abc2_R-abc3   ... and abc3 as remote reference
+DEFAULT_OUTPUT_NAME = "{name}-{fs}Hz{h_suffix}{r_suffix}"
+INVALID_FILENAME_CHARS = '<>:"/\\|?*'
+
+
+def output_name(template: Optional[str], run_name: str, site: str, fs: float,
+                borrow: Optional[str], remote: Optional[str]) -> str:
+    """
+    Build the output file name (no extension) from a template.
+
+    Placeholders: {name} run name (default: site), {site}, {fs} sampling rate after
+    decimation (e.g. 150, 30, 24000), {borrow} / {remote} station names or empty,
+    {h_suffix} '_H-<borrow>' or empty, {r_suffix} '_R-<remote>' or empty.
+    """
+    fields = {
+        "name": run_name, "site": site, "fs": f"{fs:g}",
+        "borrow": borrow or "", "remote": remote or "",
+        "h_suffix": f"_H-{borrow}" if borrow else "",
+        "r_suffix": f"_R-{remote}" if remote else "",
+    }
+    template = template or DEFAULT_OUTPUT_NAME
+    try:
+        name = template.format(**fields)
+    except (KeyError, IndexError, ValueError) as e:
+        raise ValueError(f"Invalid output_name template {template!r}: {e}. "
+                         f"Placeholders: {', '.join('{' + k + '}' for k in fields)}") from e
+    bad = sorted({c for c in name if c in INVALID_FILENAME_CHARS})
+    if not name.strip() or bad:
+        raise ValueError(f"output_name {template!r} gives an invalid file name {name!r}"
+                         + (f" (contains {' '.join(bad)})" if bad else ""))
+    return name
+
+
+def _final_fs(rate: int, decimation: Any) -> float:
+    factors = [] if not decimation else (decimation if isinstance(decimation, list) else [decimation])
+    fs = float(rate)
+    for factor in factors:
+        fs = fs / int(factor)
+    return fs
 
 RUN_ONLY_KEYS = {"site", "name", "borrow_h_from", "remote", "run", "per_rate"}
 TOP_LEVEL_KEYS = {"project_dir", "output_dir", "metadata_source", "defaults", "runs"}
@@ -97,6 +142,18 @@ def _check_invert_channels(value: Any, where: str) -> None:
             f"[] inverts nothing.")
 
 
+def _check_output_name(value: Any, where: str) -> None:
+    """output_name must be null or a template string that formats to a valid file name."""
+    if value is None:
+        return
+    if not isinstance(value, str):
+        raise ConfigError(f"Invalid output_name in {where}: {value!r} (must be a text template).")
+    try:
+        output_name(value, "abc1", "abc1", 150.0, "abc2", "abc3")
+    except ValueError as e:
+        raise ConfigError(f"In {where}: {e}") from e
+
+
 def load_config(path: str) -> Dict[str, Any]:
     with open(path, "r", encoding="utf-8") as f:
         cfg = yaml.safe_load(f) or {}
@@ -121,11 +178,14 @@ def load_config(path: str) -> Dict[str, Any]:
             _check_decimation((params or {}).get("decimation"), f"{where} per_rate[{rate}]")
             _check_invert_channels((params or {}).get("invert_channels"),
                                    f"{where} per_rate[{rate}]")
+            _check_output_name((params or {}).get("output_name"), f"{where} per_rate[{rate}]")
     _check_decimation(defaults.get("decimation"), "defaults")
     _check_invert_channels(defaults.get("invert_channels"), "defaults")
+    _check_output_name(defaults.get("output_name"), "defaults")
     for run in cfg["runs"]:
         _check_decimation(run.get("decimation"), f"run {run['site']}")
         _check_invert_channels(run.get("invert_channels"), f"run {run['site']}")
+        _check_output_name(run.get("output_name"), f"run {run['site']}")
     return cfg
 
 
@@ -304,6 +364,9 @@ def process_rate(
     parzen = params["parzen_radius"]
     parzen = utils.get_parzen(fs) if parzen == "auto" else float(parzen)
 
+    stem = output_name(params.get("output_name"), run_name, main.name, fs,
+                       borrowed_h.name if borrowed_h else None, remote.name if remote else None)
+
     lat, lon, elev = main.location()
     notch_frequency = params["notch_frequency"] or project_setup["notch_frequency"]
     procinfo = {
@@ -343,27 +406,43 @@ def process_rate(
 
     run_setup = dict(project_setup)
     run_setup["processing_mode"] = processing_mode
-    fs_label = f"{fs:g}"
-    file_name = f"{run_name}_{fs_label}Hz"
     os.makedirs(output_dir, exist_ok=True)
-    edi_ops.save_edi(estimates, procinfo, run_setup, save_path=output_dir, file_name=file_name)
-    edi_path = os.path.join(output_dir, f"edi_{file_name}.edi")
+    # save_edi always writes edi_<file_name>.edi; rename it to <stem>.edi
+    edi_ops.save_edi(estimates, procinfo, run_setup, save_path=output_dir, file_name=stem)
+    edi_path = os.path.join(output_dir, f"{stem}.edi")
+    os.replace(os.path.join(output_dir, f"edi_{stem}.edi"), edi_path)
     log(f"  Saved {edi_path}")
     record["edi"] = edi_path
 
     if params.get("save_plots"):
-        from sigmt.core import plots
-        plot_dir = os.path.join(output_dir, "plots", file_name)
-        os.makedirs(plot_dir, exist_ok=True)
-        plots.plot_mt_app_res(estimates, procinfo, save_path=plot_dir)
-        if processing_mode == "MT + Tipper":
-            plots.plot_tipper(estimates, procinfo, save_path=plot_dir)
-        plots.plot_coherency(estimates, procinfo, save_path=plot_dir)
-        record["plots"] = plot_dir
+        record["plots"] = _save_plots(estimates, procinfo, processing_mode,
+                                      os.path.join(output_dir, "plots"), stem)
+        log(f"  Plots: {', '.join(os.path.basename(p) for p in record['plots'])}")
 
     record["parameters"] = {k: (float(v) if isinstance(v, np.floating) else v)
                             for k, v in procinfo.items()}
     return record
+
+
+def _save_plots(estimates, procinfo, processing_mode, plot_dir, stem) -> List[str]:
+    """Save the plots as <plot_dir>/<stem>_<kind>.png (plots.py names files by time stamp)."""
+    import shutil
+    import tempfile
+    from sigmt.core import plots
+
+    makers = [("app_res_phase", plots.plot_mt_app_res), ("coherency", plots.plot_coherency)]
+    if processing_mode == "MT + Tipper":
+        makers.insert(1, ("tipper", plots.plot_tipper))
+    os.makedirs(plot_dir, exist_ok=True)
+    saved = []
+    for kind, maker in makers:
+        with tempfile.TemporaryDirectory(dir=plot_dir) as tmp:
+            maker(estimates, procinfo, save_path=tmp)
+            for png in os.listdir(tmp):
+                target = os.path.join(plot_dir, f"{stem}_{kind}.png")
+                shutil.move(os.path.join(tmp, png), target)
+                saved.append(target)
+    return saved
 
 
 # ----------------------------------------------------------------------------
@@ -415,6 +494,14 @@ def run_batch(config_path: str, only: Optional[List[str]] = None, dry_run: bool 
 
     station_cache: Dict[str, PhoenixStation] = {}
     summary = []
+    used_names: Dict[str, str] = {}  # output file name -> "run @ rate" that produced it
+    used_log_stems: Dict[str, int] = {}
+
+    def claim_name(stem: str, owner: str) -> None:
+        if stem in used_names:
+            raise ValueError(f"Output name {stem!r} is already used by {used_names[stem]}; "
+                             f"set a different output_name or run name.")
+        used_names[stem] = owner
     for run in cfg["runs"]:
         name = run.get("name") or run["site"]
         if only and name not in only and run["site"] not in only:
@@ -457,7 +544,13 @@ def run_batch(config_path: str, only: Optional[List[str]] = None, dry_run: bool 
                     chans = ", ".join(f"{s.component}<-{s.station.name}:{s.tag}" for s in sources)
                     inv = (", inverted " + ", ".join(f"{c} ({w})" for c, w in inversions.items())
                            if inversions else "")
+                    stem = output_name(params.get("output_name"), name, main.name,
+                                       _final_fs(rate, params.get("decimation")),
+                                       borrowed.name if borrowed else None,
+                                       remote.name if remote else None)
+                    claim_name(stem, f"{name} @ {rate} Hz")
                     log(f"  [{rate} Hz] {chans}; coil serials {serials}{inv}")
+                    log(f"  [{rate} Hz] output: {stem}.edi")
                     for w in warnings:
                         log(f"  WARNING: {w}")
                     summary.append((name, rate, "ok (dry run)"))
@@ -482,6 +575,11 @@ def run_batch(config_path: str, only: Optional[List[str]] = None, dry_run: bool 
             t0 = time.time()
             try:
                 params = params_for(cfg, run, rate)
+                claim_name(output_name(params.get("output_name"), name, main.name,
+                                       _final_fs(rate, params.get("decimation")),
+                                       borrowed.name if borrowed else None,
+                                       remote.name if remote else None),
+                           f"{name} @ {rate} Hz")
                 record = process_rate(project_dir, project_setup, output_dir, name, main,
                                       borrowed, remote, rate, params, log)
                 record["config_parameters"] = params
@@ -495,7 +593,15 @@ def run_batch(config_path: str, only: Optional[List[str]] = None, dry_run: bool 
                 summary.append((name, rate, f"failed: {e}"))
 
         os.makedirs(output_dir, exist_ok=True)
-        log_path = os.path.join(output_dir, f"{name}_processing_log.yaml")
+        log_stem = output_name("{name}{h_suffix}{r_suffix}", name, main.name, 0,
+                               borrowed.name if borrowed else None,
+                               remote.name if remote else None)
+        # Several runs can share site/borrow/remote (e.g. different decimation): number them.
+        count = used_log_stems.get(log_stem, 0) + 1
+        used_log_stems[log_stem] = count
+        if count > 1:
+            log_stem = f"{log_stem}_{count}"
+        log_path = os.path.join(output_dir, f"{log_stem}_processing_log.yaml")
         with open(log_path, "w", encoding="utf-8") as f:
             yaml.safe_dump(_plain(run_log), f, sort_keys=False)
         log(f"  Processing log: {log_path}")

@@ -4,8 +4,11 @@
 # Check only:  sigmt-batch phoenix_batch_example.yaml --dry-run
 # One run:     sigmt-batch phoenix_batch_example.yaml --only atha21_20
 #
-# One EDI is written per run per sampling rate, named edi_<name>_<fs>Hz.edi,
-# plus a <name>_processing_log.yaml recording which stations/coils/parameters
+# One EDI is written per run per sampling rate, named (by default)
+#   <name>-<fs>Hz[_H-<borrowed H site>][_R-<remote site>].edi
+# e.g. abc1-150Hz.edi, abc1-150Hz_H-abc2.edi, abc1-150Hz_H-abc2_R-abc3.edi
+# (see output_name below to change it), plus a
+# <name>[_H-..][_R-..]_processing_log.yaml recording which stations/coils/parameters
 # were used. Merge the per-rate EDIs afterwards with the EDI merger.
 
 # SigMT Phoenix project folder (contains time_series/, calibration_files/, project_setup/)
@@ -51,7 +54,16 @@ defaults:
                              #   [hx] - invert exactly these channels (ex ey hx hy hz rx ry);
                              #          polInv is then ignored completely
                              #   []   - invert nothing, even if polInv is set
-  save_plots: false          # save app. res/phase, tipper and coherency PNGs
+  save_plots: false          # save app. res/phase, tipper and coherency PNGs to
+                             # <output_dir>/plots/<output name>_<plot>.png
+  output_name: null          # file name (no extension) for the EDI and plots.
+                             # null = '{name}-{fs}Hz{h_suffix}{r_suffix}', e.g. abc1-150Hz_H-abc2_R-abc3
+                             # Placeholders: {name} run name (default: site), {site},
+                             #   {fs} sampling rate after decimation, {borrow}, {remote}
+                             #   (station names or empty), {h_suffix} ('_H-<borrow>' or empty),
+                             #   {r_suffix} ('_R-<remote>' or empty).
+                             # e.g. output_name: '{site}_{fs}Hz{r_suffix}'
+                             # Two outputs with the same name in one batch are refused.
 
   # Optional per-sampling-rate overrides (any parameter above except sampling_rates),
   # keyed by the recorded sampling rate (before any decimation).
@@ -64,7 +76,7 @@ defaults:
 #   site:          main station (E-lines, and Hz if it has one; EDI location comes from here)
 #   borrow_h_from: station whose Hx/Hy coils are used (optional)
 #   remote:        remote-reference station, uses its own Hx/Hy coils (optional)
-#   name:          name used for the EDI/log (default: site)
+#   name:          name used in the EDI file name ({name}) and inside the EDI (default: site)
 #   run:           false to skip (e.g. already processed); --only NAME forces it
 # Any parameter from 'defaults' (and per_rate) can also be set per run.
 runs:

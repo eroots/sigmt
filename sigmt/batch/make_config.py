@@ -51,6 +51,8 @@ DEFAULT_COMMENTS = {
     "invert_channels": "null = follow metadata polInv; a list (e.g. [hx]) = exactly these, "
                        "polInv ignored; [] = none",
     "save_plots": "save app. res/phase, tipper and coherency PNGs",
+    "output_name": "null = <name>-<fs>Hz[_H-<borrow>][_R-<remote>]; or a template, "
+                   "e.g. '{site}_{fs}Hz'",
 }
 
 
