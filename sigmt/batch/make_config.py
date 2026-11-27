@@ -44,7 +44,7 @@ DEFAULT_COMMENTS = {
     "md_threshold": "Mahalanobis distance threshold",
     "processing_mode": "null = from project setup; 'MT + Tipper' or 'MT Only'",
     "hz_source": "auto / main / borrowed / none",
-    "coherency_threshold": "e.g. {threshold: 0.9, min_percent: 20}",
+    "coherency_threshold": "e.g. 0.9 (min_percent 20) or {threshold: 0.9, min_percent: 20}",
     "pd_threshold": "e.g. {component: Electric, min: -10, max: 10}",
     "coil_serials": "override coil serials, e.g. {hx: 1506, hy: 1504}",
     "segment_time_offsets": "24 kHz only, e.g. {other_site: -1}; a failed run suggests the value",

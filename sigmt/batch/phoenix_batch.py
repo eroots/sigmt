@@ -142,6 +142,63 @@ def _check_invert_channels(value: Any, where: str) -> None:
             f"[] inverts nothing.")
 
 
+def _is_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def normalize_coherency_threshold(value: Any) -> Optional[Dict[str, float]]:
+    """
+    coherency_threshold may be null, a number (the threshold; min_percent defaults to 20,
+    as in the GUI) or {threshold: x, min_percent: y} (either key optional).
+    Returns {threshold, min_percent} or None; raises ValueError if invalid.
+    """
+    if value is None or value is False:
+        return None
+    if _is_number(value):
+        value = {"threshold": value}
+    if not isinstance(value, dict) or set(value) - {"threshold", "min_percent"}:
+        raise ValueError(
+            f"coherency_threshold must be null, a number (e.g. 0.9) or "
+            f"{{threshold: 0.9, min_percent: 20}}; got {value!r}")
+    out = {"threshold": value.get("threshold", 0.9), "min_percent": value.get("min_percent", 20)}
+    if not all(_is_number(v) for v in out.values()):
+        raise ValueError(f"coherency_threshold values must be numbers; got {value!r}")
+    if not 0 <= out["threshold"] <= 1 or not 0 <= out["min_percent"] <= 100:
+        raise ValueError(f"coherency_threshold needs 0 <= threshold <= 1 and "
+                         f"0 <= min_percent <= 100; got {value!r}")
+    return {k: float(v) for k, v in out.items()}
+
+
+def normalize_pd_threshold(value: Any) -> Optional[Dict[str, Any]]:
+    """
+    pd_threshold may be null or {component: Electric|Magnetic, min: deg, max: deg}
+    (keys optional; defaults Electric, -10, 10 as in the GUI).
+    Returns the filled-in dict or None; raises ValueError if invalid.
+    """
+    if value is None or value is False:
+        return None
+    if not isinstance(value, dict) or set(value) - {"component", "min", "max"}:
+        raise ValueError(
+            f"pd_threshold must be null or {{component: Electric, min: -10, max: 10}}; "
+            f"got {value!r}")
+    component = str(value.get("component", "Electric")).capitalize()
+    lo, hi = value.get("min", -10), value.get("max", 10)
+    if component not in ("Electric", "Magnetic"):
+        raise ValueError(f"pd_threshold component must be Electric or Magnetic; got {value!r}")
+    if not (_is_number(lo) and _is_number(hi)) or lo >= hi:
+        raise ValueError(f"pd_threshold min and max must be numbers with min < max; got {value!r}")
+    return {"component": component, "min": float(lo), "max": float(hi)}
+
+
+def _check_thresholds(section: Dict, where: str) -> None:
+    for key, fn in (("coherency_threshold", normalize_coherency_threshold),
+                    ("pd_threshold", normalize_pd_threshold)):
+        try:
+            fn(section.get(key))
+        except ValueError as e:
+            raise ConfigError(f"In {where}: {e}") from e
+
+
 def _check_output_name(value: Any, where: str) -> None:
     """output_name must be null or a template string that formats to a valid file name."""
     if value is None:
@@ -179,13 +236,16 @@ def load_config(path: str) -> Dict[str, Any]:
             _check_invert_channels((params or {}).get("invert_channels"),
                                    f"{where} per_rate[{rate}]")
             _check_output_name((params or {}).get("output_name"), f"{where} per_rate[{rate}]")
+            _check_thresholds(params or {}, f"{where} per_rate[{rate}]")
     _check_decimation(defaults.get("decimation"), "defaults")
     _check_invert_channels(defaults.get("invert_channels"), "defaults")
     _check_output_name(defaults.get("output_name"), "defaults")
+    _check_thresholds(defaults, "defaults")
     for run in cfg["runs"]:
         _check_decimation(run.get("decimation"), f"run {run['site']}")
         _check_invert_channels(run.get("invert_channels"), f"run {run['site']}")
         _check_output_name(run.get("output_name"), f"run {run['site']}")
+        _check_thresholds(run, f"run {run['site']}")
     return cfg
 
 
@@ -276,18 +336,16 @@ def _data_selection(dataset, processing_mode, params, log):
         dataset["coh_hz"] = (("time_window", "frequency"), dstools.cohhz(dataset))
     dataset["alpha_h"], dataset["alpha_e"] = dstools.pdvalues(dataset)
 
-    coh = params.get("coherency_threshold")
+    coh = normalize_coherency_threshold(params.get("coherency_threshold"))
     if coh:
         channels = ["ex", "ey", "hz"] if processing_mode == "MT + Tipper" else ["ex", "ey"]
-        dataset = pds.perform_coh_thresh(dataset, float(coh.get("threshold", 0.9)),
-                                         float(coh.get("min_percent", 20)), channels)
+        dataset = pds.perform_coh_thresh(dataset, coh["threshold"], coh["min_percent"], channels)
         log(f"  Coherency threshold applied: {coh}")
 
-    pd_cfg = params.get("pd_threshold")
+    pd_cfg = normalize_pd_threshold(params.get("pd_threshold"))
     if pd_cfg:
-        component = str(pd_cfg.get("component", "Electric")).capitalize()
-        dataset = pds.perform_pd_selection(dataset, component, float(pd_cfg.get("min", -10)),
-                                           float(pd_cfg.get("max", 10)))
+        dataset = pds.perform_pd_selection(dataset, pd_cfg["component"], pd_cfg["min"],
+                                           pd_cfg["max"])
         log(f"  PD threshold applied: {pd_cfg}")
     return dataset
 

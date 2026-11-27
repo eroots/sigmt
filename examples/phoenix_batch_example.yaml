@@ -41,7 +41,7 @@ defaults:
                              # (falls back to 'MT Only' automatically if no Hz is in use)
   hz_source: auto            # auto: main site's Hz if recorded, otherwise none
                              # main / borrowed / none
-  coherency_threshold: null  # e.g. {threshold: 0.9, min_percent: 20}
+  coherency_threshold: null  # e.g. 0.9 (min_percent 20) or {threshold: 0.9, min_percent: 20}
   pd_threshold: null         # e.g. {component: Electric, min: -10, max: 10}
   coil_serials: null         # override coil serials, e.g. {hx: 1506, hy: 1504}
   segment_time_offsets: null # segmented data (> 150 Hz) only: shift a station's burst timestamps
