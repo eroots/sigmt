@@ -35,6 +35,12 @@ defaults:
                              # Applies to every sampling rate of the run; to decimate only one
                              # rate, set it under per_rate (see below), e.g. per_rate: {150: {decimation: 5}}
   fft_length: auto           # 'auto' or an integer power of 2
+  max_period: null           # longest period (s) to estimate, e.g. 200: picks the shortest
+                             # fft_length that reaches it (keeping as many windows as possible).
+                             # The longest period is ~1/15 of the window (L/fs) at parzen 0.4
+                             # (~1/25 at 0.25), so long periods need long records or decimation.
+                             # Use instead of fft_length (leave fft_length: auto). If the data are
+                             # too short, the longest possible fft_length is used, with a warning.
   parzen_radius: auto        # 'auto' (0.25 for fs >= 512 Hz, else 0.4) or a number
   md_threshold: 1.5          # Mahalanobis distance threshold
   processing_mode: null      # null = from project setup; 'MT + Tipper' or 'MT Only'

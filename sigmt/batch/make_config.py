@@ -54,6 +54,7 @@ DEFAULT_COMMENTS = {
     "output_name": "null = <name>-<fs>Hz[_H-<borrow>][_R-<remote>]; or a template, "
                    "e.g. '{site}_{fs}Hz'",
     "if_exists": "existing output: rename (add _run_<n>) / overwrite / skip",
+    "max_period": "longest period (s) to estimate, e.g. 200; picks fft_length (keep it 'auto')",
 }
 
 

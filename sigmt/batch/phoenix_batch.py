@@ -51,6 +51,7 @@ DEFAULT_PARAMS: Dict[str, Any] = {
     "invert_channels": None,        # None -> follow metadata polInv; a list -> exactly these
                                     # channels are inverted (polInv ignored), [] -> none
     "save_plots": False,
+    "max_period": None,             # None, or longest period (s) wanted: picks fft_length
     "output_name": None,            # None -> DEFAULT_OUTPUT_NAME; or a template, see output_name()
     "if_exists": "rename",          # rename / overwrite / skip, when an output already exists
 }
@@ -262,6 +263,12 @@ def _check_thresholds(section: Dict, where: str) -> None:
             raise ConfigError(f"In {where}: {e}") from e
 
 
+def _check_max_period(value: Any, where: str) -> None:
+    if value is not None and (not _is_number(value) or value <= 0):
+        raise ConfigError(f"Invalid max_period in {where}: {value!r}. Use null or a period in "
+                          f"seconds greater than 0 (e.g. 200).")
+
+
 def _check_if_exists(value: Any, where: str) -> None:
     if value is not None and value not in IF_EXISTS_MODES:
         raise ConfigError(f"Invalid if_exists in {where}: {value!r}. "
@@ -307,17 +314,20 @@ def load_config(path: str) -> Dict[str, Any]:
             _check_output_name((params or {}).get("output_name"), f"{where} per_rate[{rate}]")
             _check_thresholds(params or {}, f"{where} per_rate[{rate}]")
             _check_if_exists((params or {}).get("if_exists"), f"{where} per_rate[{rate}]")
+            _check_max_period((params or {}).get("max_period"), f"{where} per_rate[{rate}]")
     _check_decimation(defaults.get("decimation"), "defaults")
     _check_invert_channels(defaults.get("invert_channels"), "defaults")
     _check_output_name(defaults.get("output_name"), "defaults")
     _check_thresholds(defaults, "defaults")
     _check_if_exists(defaults.get("if_exists"), "defaults")
+    _check_max_period(defaults.get("max_period"), "defaults")
     for run in cfg["runs"]:
         _check_decimation(run.get("decimation"), f"run {run['site']}")
         _check_invert_channels(run.get("invert_channels"), f"run {run['site']}")
         _check_output_name(run.get("output_name"), f"run {run['site']}")
         _check_thresholds(run, f"run {run['site']}")
         _check_if_exists(run.get("if_exists"), f"run {run['site']}")
+        _check_max_period(run.get("max_period"), f"run {run['site']}")
     return cfg
 
 
@@ -337,14 +347,66 @@ def params_for(cfg: Dict, run: Dict, rate: Optional[int]) -> Dict[str, Any]:
 # ----------------------------------------------------------------------------
 # Processing (mirrors sigmt/gui/phoenix/phoenix.py)
 # ----------------------------------------------------------------------------
-def _auto_fft_length(nsamples: int, file_type: str, decimated: bool) -> int:
-    from sigmt.utils import utils
+def _fft_candidates(nsamples: int, decimated: bool) -> List[int]:
+    """FFT lengths the GUI would offer for this many samples (longest first)."""
     if decimated:
         candidates = [v for v in FFT_VALUES if v <= nsamples]
     else:
         candidates = [v for v in FFT_VALUES if v < nsamples]
     if not candidates:
         raise ValueError(f"Only {nsamples} samples available; too few for any FFT length.")
+    return candidates
+
+
+def longest_period(fs: float, parzen: float, fft_length: int, frequencies_per_decade: int) -> float:
+    """Longest period (s) that band averaging will estimate for these settings (0 if none)."""
+    from sigmt.utils import utils
+    try:
+        freqs = utils.get_target_frequency_list(
+            sampling_frequency=fs, parzen_window_radius=parzen, fft_length=fft_length,
+            frequencies_per_decade=frequencies_per_decade)
+    except (ValueError, IndexError):
+        return 0.0
+    return float(1.0 / freqs.min()) if len(freqs) else 0.0
+
+
+def fft_length_for_max_period(max_period: float, fs: float, parzen: float,
+                              frequencies_per_decade: int,
+                              longest_allowed: Optional[int] = None) -> Tuple[int, float, bool]:
+    """
+    Shortest FFT length whose longest estimated period is >= max_period.
+
+    :param longest_allowed: longest FFT length the data allow (None = no limit)
+    :return: (fft_length, longest period it gives, whether max_period was reached). If it
+             cannot be reached, the longest allowed FFT length is returned with reached=False.
+    """
+    best = None
+    for length in sorted(FFT_VALUES):
+        if longest_allowed is not None and length > longest_allowed:
+            break
+        period = longest_period(fs, parzen, length, frequencies_per_decade)
+        best = (length, period)
+        if period >= max_period * (1 - 1e-9):
+            return length, period, True
+    if best is None:
+        raise ValueError("No FFT length is possible for this data.")
+    return best[0], best[1], False
+
+
+def _count_windows(time_series, fft_length: int) -> int:
+    """Number of 50 %-overlapping windows over all runs."""
+    step = fft_length // 2
+    total = 0
+    for run in time_series.values():
+        n = len(next(iter(run.values())))
+        if n >= fft_length:
+            total += (n - fft_length) // step + 1
+    return total
+
+
+def _auto_fft_length(nsamples: int, file_type: str, decimated: bool) -> int:
+    from sigmt.utils import utils
+    candidates = _fft_candidates(nsamples, decimated)
     if file_type == "decimated_segmented":
         return candidates[0]
     suggested = utils.get_fftlength(nsamples)
@@ -492,11 +554,42 @@ def process_rate(
     first_run = next(iter(time_series.values()))
     nsamples = len(next(iter(first_run.values())))
 
-    fft_length = params["fft_length"]
-    fft_length = (_auto_fft_length(nsamples, file_type, bool(factors))
-                  if fft_length == "auto" else int(fft_length))
     parzen = params["parzen_radius"]
     parzen = utils.get_parzen(fs) if parzen == "auto" else float(parzen)
+    frequencies_per_decade = int(project_setup["frequencies_per_decade"])
+
+    fft_length = params["fft_length"]
+    max_period = params.get("max_period")
+    if max_period is not None:
+        if fft_length != "auto":
+            raise ValueError(f"Both fft_length ({fft_length}) and max_period ({max_period}) are "
+                             f"set for this run/rate; set only one of them.")
+        allowed = _fft_candidates(nsamples, bool(factors))[0]
+        fft_length, achieved, reached = fft_length_for_max_period(
+            float(max_period), fs, parzen, frequencies_per_decade, allowed)
+        if reached:
+            log(f"  max_period {max_period:g} s -> fft_length {fft_length} "
+                f"(longest period estimated: {achieved:.1f} s)")
+        else:
+            msg = (f"max_period {max_period:g} s cannot be reached: with {nsamples} samples "
+                   f"per run at {fs:g} Hz the longest FFT length is {fft_length}, giving "
+                   f"{achieved:.1f} s. Decimate further or record longer.")
+            log(f"  WARNING: {msg}")
+            record["warnings"].append(msg)
+    elif fft_length == "auto":
+        fft_length = _auto_fft_length(nsamples, file_type, bool(factors))
+    else:
+        fft_length = int(fft_length)
+
+    n_windows = _count_windows(time_series, fft_length)
+    record["longest_period_s"] = round(longest_period(fs, parzen, fft_length,
+                                                      frequencies_per_decade), 2)
+    record["n_windows"] = n_windows
+    if n_windows < 20:
+        msg = (f"Only {n_windows} time windows with fft_length {fft_length}; robust estimates "
+               f"may be poor. Consider a shorter fft_length / max_period.")
+        log(f"  WARNING: {msg}")
+        record["warnings"].append(msg)
 
     lat, lon, elev = main.location()
     notch_frequency = params["notch_frequency"] or project_setup["notch_frequency"]
@@ -514,13 +607,14 @@ def process_rate(
         "notch_frequency": float(notch_frequency),
         "target_frequency_table_type": project_setup.get(
             "target_frequency_table_type", "Default").lower(),
-        "frequencies_per_decade": int(project_setup["frequencies_per_decade"]),
+        "frequencies_per_decade": frequencies_per_decade,
         "lat": lat,
         "lon": lon,
         "elev": elev,
         "start_time": main.metadata["start"],
     }
     log(f"  fs={fs} Hz, samples/run={nsamples}, runs={len(time_series)}, fft={fft_length}, "
+        f"windows={n_windows}, longest period={record['longest_period_s']} s, "
         f"parzen={parzen}, MD={procinfo['md_thresh']}, notch={procinfo['notch']}, "
         f"mode={processing_mode}")
 
@@ -695,6 +789,19 @@ def run_batch(config_path: str, only: Optional[List[str]] = None, dry_run: bool 
                            if inversions else "")
                     stem, final, note = plan_output(params, name, main, borrowed, remote, rate)
                     log(f"  [{rate} Hz] {chans}; coil serials {serials}{inv}")
+                    if params.get("max_period") is not None:
+                        if params["fft_length"] != "auto":
+                            raise ValueError("Both fft_length and max_period are set; "
+                                             "set only one of them.")
+                        fs_out = _final_fs(rate, params.get("decimation"))
+                        parzen = (utils.get_parzen(fs_out) if params["parzen_radius"] == "auto"
+                                  else float(params["parzen_radius"]))
+                        length, period, _ = fft_length_for_max_period(
+                            float(params["max_period"]), fs_out, parzen,
+                            int(project_setup["frequencies_per_decade"]))
+                        log(f"  [{rate} Hz] max_period {params['max_period']:g} s -> fft_length "
+                            f"{length} at {fs_out:g} Hz (longest period {period:.1f} s; needs at "
+                            f"least {length} samples per run)")
                     if final is None:
                         log(f"  [{rate} Hz] output: would skip ({note})")
                     else:

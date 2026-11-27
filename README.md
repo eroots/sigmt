@@ -60,7 +60,8 @@ automatically; `invert_channels` sets the inverted channels explicitly instead. 
 `<site>-<fs>Hz[_H-<borrowed H site>][_R-<remote site>].edi` (e.g. `abc1-150Hz_H-abc2_R-abc3.edi`;
 change it with `output_name`), together with a processing log. Existing outputs are kept:
 by default a re-run writes `..._run_2`, `..._run_3` (set `if_exists` to `overwrite` or
-`skip`, or use `--if-exists`). See
+`skip`, or use `--if-exists`). Instead of an FFT length, `max_period` can give the longest
+period to estimate (in seconds) and the FFT length is chosen to reach it. See
 [examples/phoenix_batch_example.yaml](examples/phoenix_batch_example.yaml) for all options.
 
 ## How to cite?
